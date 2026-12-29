@@ -1,0 +1,124 @@
+-- Ito stochastic optimal control, derivative-exact Milstein stepping,
+-- nested second-order Ito infinitesimal generator L^u V(x), Fokker-Planck moment ODEs,
+-- and risk-sensitive HJB / MPPI cost functionals in Selection Calculus (.sel).
+--
+-- Lowered via sel2metal in src/live.py into Python, ES modules, and WebGPU WGSL.
+-- Zero hand-coded Hessians or diffusion derivatives: every dG/dx and d^2 V / dx^2
+-- comes directly from nested '[...] symbolic differentiation in sel2metal.
+
+-- 1. Signal-dependent actuator, contact-slip, and aerodynamic diffusion laws -----------------------
+
+-- Smooth signal-dependent motor torque diffusion:
+-- G_u(u, sig_u0, sig_um) = sqrt(sig_u0^2 + (sig_um * u)^2)
+-- When sig_u0 = 0 and sig_um = 0, G_u = 0 identically!
+motor_diff(u, sig_u0, sig_um) =
+  (sig_u0 * sig_u0 + sig_um * sig_um * u * u > 0.0) *
+  sqrt(max(sig_u0 * sig_u0 + sig_um * sig_um * u * u, 1e-30))
+
+-- State- and control-dependent velocity/slip diffusion for a joint or contact coordinate:
+-- G_x(q, v, u, sig_u0, sig_um, sig_slip, sig_wind) =
+--   sig_u0 + sig_um * sqrt(u^2 + 1e-8 * (sig_um > 0)) + sig_slip * v + sig_wind * cos(q)
+state_ctrl_diff(q, v, u, sig_u0, sig_um, sig_slip, sig_wind) =
+  sig_u0 + sig_um * u_mag + sig_slip * v + sig_wind * cos(q)
+  where u_mag = (sig_um > 0.0) * sqrt(u * u + 1e-8)
+
+-- Exact symbolic Milstein velocity-diffusion correction:
+-- For dv = f_v(q, v, u) dt + G_v(q, v, u) dW_t,
+-- the strong order-1.0 Milstein term is 0.5 * G_v * ('[v] G_v) * (dW^2 - dt), where dW = sqrt(dt) * z.
+state_ctrl_mil(q, v, u, sig_u0, sig_um, sig_slip, sig_wind) =
+  0.5 * g * ('[v] state_ctrl_diff(q, v, u, sig_u0, sig_um, sig_slip, sig_wind))
+  where g = state_ctrl_diff(q, v, u, sig_u0, sig_um, sig_slip, sig_wind)
+
+-- One Milstein velocity step with deterministic drift fv and standard normal draw z:
+milstein_v_step(q, v, u, fv, sig_u0, sig_um, sig_slip, sig_wind, dt, z) =
+  v + fv * dt + g * sqrt(dt) * z + mil * dt * (z * z - 1.0)
+  where g = state_ctrl_diff(q, v, u, sig_u0, sig_um, sig_slip, sig_wind)
+        mil = state_ctrl_mil(q, v, u, sig_u0, sig_um, sig_slip, sig_wind)
+
+-- 2. Linear-Quadratic / Ornstein-Uhlenbeck Mechanical Oscillator Benchmark -------------------------
+-- dx = v dt
+-- dv = (-k_spring * x - b_damp * v + u) dt + (sig_add + sig_mult_x * x + sig_mult_v * v + sig_mult_u * u) dW
+-- Used to verify 4,096-path WebGPU & 16,384-path Milstein Monte Carlo against analytical Fokker-Planck / Lyapunov ODE!
+
+ou_osc_drift_v(x, v, u, k_spring, b_damp) =
+  0.0 - k_spring * x - b_damp * v + u
+
+ou_osc_diff_v(x, v, u, sig_add, sig_mult_x, sig_mult_v, sig_mult_u) =
+  sig_add + sig_mult_x * x + sig_mult_v * v + sig_mult_u * u
+
+ou_osc_mil_v(x, v, u, sig_add, sig_mult_x, sig_mult_v, sig_mult_u) =
+  0.5 * g * ('[v] ou_osc_diff_v(x, v, u, sig_add, sig_mult_x, sig_mult_v, sig_mult_u))
+  where g = ou_osc_diff_v(x, v, u, sig_add, sig_mult_x, sig_mult_v, sig_mult_u)
+
+ou_osc_step_x(x, v, u, k_spring, b_damp, sig_add, sig_mult_x, sig_mult_v, sig_mult_u, dt, z) =
+  x + 0.5 * (v + vn) * dt
+  where vn = ou_osc_step_v(x, v, u, k_spring, b_damp, sig_add, sig_mult_x, sig_mult_v, sig_mult_u, dt, z)
+
+ou_osc_step_v(x, v, u, k_spring, b_damp, sig_add, sig_mult_x, sig_mult_v, sig_mult_u, dt, z) =
+  v + fv * dt + g * sqrt(dt) * z + mil * dt * (z * z - 1.0)
+  where fv = ou_osc_drift_v(x, v, u, k_spring, b_damp)
+        g = ou_osc_diff_v(x, v, u, sig_add, sig_mult_x, sig_mult_v, sig_mult_u)
+        mil = ou_osc_mil_v(x, v, u, sig_add, sig_mult_x, sig_mult_v, sig_mult_u)
+
+-- 3. Nested 2nd-Order Symbolic Ito Infinitesimal Generator L^u V(x) --------------------------------
+-- For 2-state mechanical phase slice x = (q, v) with quadratic-plus-nonquadratic value function
+--   V(q, v) = 0.5 * (p_qq * dq^2 + 2 * p_qv * dq * dv + p_vv * dv^2) + w_cos * (1 - cos(dq)) + w_bar * exp(k_bar * (dq^2 - r_safe^2))
+-- where dq = q - q_des, dv = v - v_des, and drift (fq, fv), diffusion (gq, gv):
+--   L^u V(q, v) = ('[q] V)*fq + ('[v] V)*fv + 0.5 * (gq^2 * '[q]'[q] V + 2*gq*gv * '[q]'[v] V + gv^2 * '[v]'[v] V)
+-- Look: zero hand-coded Hessians! sel2metal differentiates V twice symbolically!
+
+value_fn_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar) =
+  0.5 * (p_qq * dq * dq + 2.0 * p_qv * dq * dv + p_vv * dv * dv)
+  + w_cos * (1.0 - cos(dq))
+  + 0.25 * w_bar * dq * dq * dq * dq
+  where dq = q - q_des
+        dv = v - v_des
+
+ito_hess_trace_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar, gq, gv) =
+  gq * gq * ('[q] ('[q] value_fn_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar)))
+  + 2.0 * gq * gv * ('[q] ('[v] value_fn_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar)))
+  + gv * gv * ('[v] ('[v] value_fn_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar)))
+
+ito_generator_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar, fq, fv, gq, gv) =
+  ('[q] value_fn_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar)) * fq
+  + ('[v] value_fn_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar)) * fv
+  + 0.5 * ito_hess_trace_2d(q, v, q_des, v_des, p_qq, p_qv, p_vv, w_cos, w_bar, gq, gv)
+
+-- 4. Fokker-Planck 2x2 Moment Covariance RHS: Sigma_dot = A * Sigma + Sigma * A^T + G * G^T --------
+-- For symmetric 2x2 block Sigma = [[s11, s12], [s12, s22]], Jacobian A = [[a11, a12], [a21, a22]],
+-- and diffusion outer product Q_noise = [[gg11, gg12], [gg12, gg22]]:
+fp_cov2_dot11(s11, s12, s22, a11, a12, gg11) =
+  2.0 * (a11 * s11 + a12 * s12) + gg11
+
+fp_cov2_dot12(s11, s12, s22, a11, a12, a21, a22, gg12) =
+  a21 * s11 + (a11 + a22) * s12 + a12 * s22 + gg12
+
+fp_cov2_dot22(s11, s12, s22, a21, a22, gg22) =
+  2.0 * (a21 * s12 + a22 * s22) + gg22
+
+-- 5. Risk-Sensitive HJB / MPPI Running & Terminal Cost + Chance-Constraint Tube Margin -------------
+-- Running cost includes quadratic tracking, control effort, and explicit risk-sensitive Ito variance
+-- / slip-hazard penalty proportional to (G(x, u)^T V_xx G(x, u)) so high multiplicative torque or
+-- icy-zone velocity variance is penalized automatically!
+
+hjb_running_cost(q_err, v_err, u, g_diff, w_q, w_v, w_u, risk_gamma, v_xx, slip_hazard) =
+  0.5 * (w_q * q_err * q_err + w_v * v_err * v_err + w_u * u * u)
+  + 0.5 * risk_gamma * (v_xx + slip_hazard) * g_diff * g_diff
+
+-- Smooth collision / slip chance-constraint barrier on 2-sigma belief-tube boundary:
+-- Given signed distance d_obs to obstacle/cliff and normal variance sigma_n^2 = n^T Sigma n,
+-- the 2-sigma lower margin is m_2sig = d_obs - 2 * sqrt(max(sigma_n2, 0) + 1e-8).
+-- Barrier rises smoothly when the 2-sigma ellipsoid approaches or penetrates d_obs <= 0.
+tube_collision_cost(d_obs, sigma_n2, k_obs, n_sig) =
+  0.5 * k_obs * viol * viol
+  where radius = n_sig * sqrt(max(sigma_n2, 0.0) + 1e-8)
+        viol = 0.5 * ((radius - d_obs) + sqrt((radius - d_obs) * (radius - d_obs) + 1e-4))
+
+-- Differentiable likelihood-ratio (Malliavin / Girsanov score) log-density of Gaussian Wiener step:
+-- log p(x_{t+1} | x_t, u_t) = -0.5 * ((dx - f*dt)^2 / (g^2 * dt) + log(2*pi*g^2*dt))
+-- Its symbolic gradient wrt policy parameter or control u gives exact score-function gradients
+-- across non-smooth contact events!
+wiener_step_logp(dx, f_drift, g_diff, dt) =
+  (0.0 - 0.5) * (res * res / var_step + log(var_step))
+  where res = dx - f_drift * dt
+        var_step = max(g_diff * g_diff * dt, 1e-10)

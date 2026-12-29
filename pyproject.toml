@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orobotics"
+version = "0.1.0"
+description = "Browser-native differentiable robotics simulator, pure-pixel embodied VLA testbed, Ito stochastic optimal control, and sel2rtl Verilog motor-reflex workbench powered by Selection Calculus (.sel)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["numpy>=1.24", "scipy>=1.11"]
+
+[project.urls]
+Homepage = "https://github.com/tjamescouch/orobotics"
+Workbench = "https://tjamescouch.github.io/orobotics/"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["orobotics", "gym_env", "live", "run", "_dynamics_gen"]

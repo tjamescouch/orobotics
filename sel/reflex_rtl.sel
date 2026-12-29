@@ -1,0 +1,39 @@
+-- Inner hardware motor-reflex loop in Selection Calculus (.sel).
+-- Compiled directly into cycle-accurate fixed-point synthesizable IEEE 1364-2005 Verilog
+-- (`examples/reflex_rtl.v`) via `sel2rtl` (`slice.build`), and bit-exact verified under `iverilog`.
+--
+-- Implements an FPGA/ASIC single-joint motor reflex channel:
+--   1. Alpha-beta / steady-state Kalman state observer (`q_hat`, `v_hat`) filtering noisy encoder `q_true + noise_q`
+--   2. Stochastic disturbance / load-torque observer (`d_hat`) estimating external kick/wind/payload wrench
+--   3. Gravity compensation `k_grav * sin(q_hat)` + PD impedance tracking `(q_ref, v_ref)` + feedforward `u_ff`
+--   4. Exact hardware rail torque saturation `clip(..., -tau_max, +tau_max)` strictly inside `[-6.0, +6.0]` N*m
+
+N = 256
+dt = 0.015625
+kp = 9.5
+kd = 2.75
+k_grav = 1.85
+alpha_q = 0.375
+beta_v = 1.5
+gamma_d = 0.125
+tau_max = 6.0
+b_plant = 0.25
+
+innov_step(q_true, noise_q, q_hat) = q_true + noise_q - q_hat
+
+reflex_cmd(q_ref, v_ref, u_ff, q_hat, v_hat, d_hat) =
+  clip(u_ff + kp * (q_ref - q_hat) + kd * (v_ref - v_hat) + k_grav * sin(q_hat) - d_hat, 0.0 - tau_max, tau_max)
+
+reflex_loop(q_ref, v_ref, u_ff, d_ext, noise_q) = q_true
+  where q_hat[t: 0..N] = q_hat[t-1] + dt * v_hat[t-1] + alpha_q * innov_step(q_true[t-1], noise_q[t-1], q_hat[t-1])
+        v_hat[t: 0..N] = v_hat[t-1] + dt * (tau_cmd[t-1] - k_grav * sin(q_hat[t-1]) - b_plant * v_hat[t-1] + d_hat[t-1]) + beta_v * innov_step(q_true[t-1], noise_q[t-1], q_hat[t-1])
+        d_hat[t: 0..N] = 0.96875 * d_hat[t-1] + gamma_d * beta_v * innov_step(q_true[t-1], noise_q[t-1], q_hat[t-1])
+        tau_cmd[t: 0..N] = 0.0 * tau_cmd[t-1] + reflex_cmd(q_ref[t-1], v_ref[t-1], u_ff[t-1], q_hat[t-1], v_hat[t-1], d_hat[t-1])
+        q_true[t: 0..N] = q_true[t-1] + dt * v_true[t-1]
+        v_true[t: 0..N] = v_true[t-1] + dt * (tau_cmd[t-1] - k_grav * sin(q_true[t-1]) - b_plant * v_true[t-1] + d_ext[t-1])
+        q_hat[0] = 0.0
+        v_hat[0] = 0.0
+        d_hat[0] = 0.0
+        tau_cmd[0] = 0.0
+        q_true[0] = 0.0
+        v_true[0] = 0.0

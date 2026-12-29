@@ -1,0 +1,20 @@
+{
+  "name": "reflex_rtl",
+  "function": "reflex_loop",
+  "streams": ["q_ref", "v_ref", "u_ff", "d_ext", "noise_q"],
+  "format": {"width": 24, "fraction": 14},
+  "float_check": {
+    "call": "reflex_loop(q_ref, v_ref, u_ff, d_ext, noise_q)",
+    "register": "q_true",
+    "max_error": 0.025
+  },
+  "formal": {
+    "bounds": {
+      "q_ref": [-2.5, 2.5],
+      "v_ref": [-4.0, 4.0],
+      "u_ff": [-4.0, 4.0],
+      "d_ext": [-8.0, 8.0],
+      "noise_q": [-0.1, 0.1]
+    }
+  }
+}

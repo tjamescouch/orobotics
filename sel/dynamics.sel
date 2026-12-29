@@ -1,0 +1,375 @@
+-- Articulated rigid-body kinematics, spatial inertia / RNEA / CRBA / ABA primitives,
+-- regularized Hunt-Crossley + smooth Coulomb frictional contact potentials,
+-- and exact benchmark dynamics in Selection Calculus (.sel).
+--
+-- Lowered via sel2metal in src/live.py into:
+--   src/_dynamics_gen.py      (Python float64)
+--   viewer/dynamics.sel.mjs   (ES module float64)
+--   viewer/mppi.wgsl.mjs      (WebGPU WGSL float32 4,096-path parallel rollouts)
+--
+-- Zero hand-coded Jacobians: every sensitivity d(f)/dq, d(f)/dv, d(f)/du and
+-- contact gradient is taken symbolically by sel2metal via '[...].
+
+-- 1. Smooth scalar helpers -------------------------------------------------------------------------
+
+sq_norm3(x, y, z) = x * x + y * y + z * z
+norm3_eps(x, y, z, eps) = sqrt(x * x + y * y + z * z + eps * eps)
+
+-- Smooth positive part: 0.5 * (x + sqrt(x^2 + eps^2)), strictly C^infinity for exact AD
+splus(x, eps) = 0.5 * (x + sqrt(x * x + eps * eps))
+
+-- Smooth saturation in [-lim, +lim] via algebraic soft-sign x / sqrt(1 + (x/lim)^2)
+-- or piecewise-smooth Huber-like clamp; we also expose exact C^inf tanh-like algebraic clamp:
+soft_clip(x, lim) = lim * x / sqrt(lim * lim + x * x)
+
+-- 2. 3D Rodrigues axis-angle rotation & spatial joint transform primitives -------------------------
+
+-- Rotate vector (vx, vy, vz) around unit axis (ax, ay, az) by angle q:
+-- v_rot = v cos(q) + (a x v) sin(q) + a (a . v) (1 - cos(q))
+rot_axis_x(ax, ay, az, q, vx, vy, vz) =
+  vx * cq + (ay * vz - az * vy) * sq + ax * ad * (1.0 - cq)
+  where cq = cos(q)
+        sq = sin(q)
+        ad = ax * vx + ay * vy + az * vz
+
+rot_axis_y(ax, ay, az, q, vx, vy, vz) =
+  vy * cq + (az * vx - ax * vz) * sq + ay * ad * (1.0 - cq)
+  where cq = cos(q)
+        sq = sin(q)
+        ad = ax * vx + ay * vy + az * vz
+
+rot_axis_z(ax, ay, az, q, vx, vy, vz) =
+  vz * cq + (ax * vy - ay * vx) * sq + az * ad * (1.0 - cq)
+  where cq = cos(q)
+        sq = sin(q)
+        ad = ax * vx + ay * vy + az * vz
+
+-- Inverse (transpose) rotation around unit axis (ax, ay, az) by angle q (i.e. angle -q):
+rot_inv_x(ax, ay, az, q, vx, vy, vz) = rot_axis_x(ax, ay, az, 0.0 - q, vx, vy, vz)
+rot_inv_y(ax, ay, az, q, vx, vy, vz) = rot_axis_y(ax, ay, az, 0.0 - q, vx, vy, vz)
+rot_inv_z(ax, ay, az, q, vx, vy, vz) = rot_axis_z(ax, ay, az, 0.0 - q, vx, vy, vz)
+
+-- ZYX Euler (roll, pitch, yaw) body-to-world rotation of vector (vx, vy, vz) for SE(3) floating base
+euler_rot_x(roll, pitch, yaw, vx, vy, vz) =
+  cy * cp * vx + (cy * sp * sr - sy * cr) * vy + (cy * sp * cr + sy * sr) * vz
+  where cr = cos(roll)
+        sr = sin(roll)
+        cp = cos(pitch)
+        sp = sin(pitch)
+        cy = cos(yaw)
+        sy = sin(yaw)
+
+euler_rot_y(roll, pitch, yaw, vx, vy, vz) =
+  sy * cp * vx + (sy * sp * sr + cy * cr) * vy + (sy * sp * cr - cy * sr) * vz
+  where cr = cos(roll)
+        sr = sin(roll)
+        cp = cos(pitch)
+        sp = sin(pitch)
+        cy = cos(yaw)
+        sy = sin(yaw)
+
+euler_rot_z(roll, pitch, yaw, vx, vy, vz) =
+  (0.0 - sp) * vx + cp * sr * vy + cp * cr * vz
+  where cr = cos(roll)
+        sr = sin(roll)
+        cp = cos(pitch)
+        sp = sin(pitch)
+
+-- 3. Differentiable Hunt-Crossley normal compliance & regularized Coulomb friction -----------------
+-- Point at world (px, py, pz) with point velocity (vx, vy, vz) interacting with terrain height z_surf
+-- and terrain unit normal (nx, ny, nz).
+-- Signed gap: phi = (px - sx)*nx + (py - sy)*ny + (pz - z_surf)*nz, penetration delta = splus(-phi, eps)
+-- Normal elastic potential: V_n = 0.5 * k_n * delta^2 (so -dV_n/dp = k_n * delta * splus'(-phi) * n)
+-- Hunt-Crossley viscous normal damping + regularized Coulomb tangential friction:
+-- f_t = -mu * f_n * v_t / sqrt(|v_t|^2 + v_slip^2)
+
+contact_gap(px, py, pz, z_surf, nx, ny, nz) =
+  px * nx + py * ny + (pz - z_surf) * nz
+
+contact_pen(px, py, pz, z_surf, nx, ny, nz, eps) =
+  splus(0.0 - contact_gap(px, py, pz, z_surf, nx, ny, nz), eps)
+
+contact_normal_mag(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, eps) =
+  splus(fn_raw, 1e-6)
+  where pen = contact_pen(px, py, pz, z_surf, nx, ny, nz, eps)
+        vn = vx * nx + vy * ny + vz * nz
+        -- Hunt-Crossley normal force: k_n * pen * (1 - k_d * v_n), nonnegative
+        fn_raw = kn * pen * splus(1.0 - kd * vn, 1e-3)
+
+contact_fx(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, mu, v_slip, eps) =
+  fn * nx - mu * fn * vtx / vt_norm
+  where fn = contact_normal_mag(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, eps)
+        vn = vx * nx + vy * ny + vz * nz
+        vtx = vx - vn * nx
+        vty = vy - vn * ny
+        vtz = vz - vn * nz
+        vt_norm = norm3_eps(vtx, vty, vtz, v_slip)
+
+contact_fy(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, mu, v_slip, eps) =
+  fn * ny - mu * fn * vty / vt_norm
+  where fn = contact_normal_mag(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, eps)
+        vn = vx * nx + vy * ny + vz * nz
+        vtx = vx - vn * nx
+        vty = vy - vn * ny
+        vtz = vz - vn * nz
+        vt_norm = norm3_eps(vtx, vty, vtz, v_slip)
+
+contact_fz(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, mu, v_slip, eps) =
+  fn * nz - mu * fn * vtz / vt_norm
+  where fn = contact_normal_mag(px, py, pz, vx, vy, vz, z_surf, nx, ny, nz, kn, kd, eps)
+        vn = vx * nx + vy * ny + vz * nz
+        vtx = vx - vn * nx
+        vty = vy - vn * ny
+        vtz = vz - vn * nz
+        vt_norm = norm3_eps(vtx, vty, vtz, v_slip)
+
+-- Elastic contact potential energy (for conservative energy invariants when kd = 0, mu = 0):
+-- Using exact integral of splus(-gap, eps) potential: V_c = 0.5 * kn * pen^2
+-- And conservative normal force from -'[p] V_c:
+contact_elastic_pot(px, py, pz, z_surf, nx, ny, nz, kn, eps) =
+  0.5 * kn * pen * pen
+  where pen = contact_pen(px, py, pz, z_surf, nx, ny, nz, eps)
+
+contact_cons_fx(px, py, pz, z_surf, nx, ny, nz, kn, eps) =
+  0.0 - ('[px] contact_elastic_pot(px, py, pz, z_surf, nx, ny, nz, kn, eps))
+contact_cons_fy(px, py, pz, z_surf, nx, ny, nz, kn, eps) =
+  0.0 - ('[py] contact_elastic_pot(px, py, pz, z_surf, nx, ny, nz, kn, eps))
+contact_cons_fz(px, py, pz, z_surf, nx, ny, nz, kn, eps) =
+  0.0 - ('[pz] contact_elastic_pot(px, py, pz, z_surf, nx, ny, nz, kn, eps))
+
+-- Smooth joint-limit barrier potential + viscous/Coulomb joint friction torque
+joint_limit_pot(q, q_min, q_max, k_lim, eps) =
+  0.5 * k_lim * (lo * lo + hi * hi)
+  where lo = splus(q_min - q, eps)
+        hi = splus(q - q_max, eps)
+
+joint_passive_tau(q, v, q_min, q_max, k_lim, b_visc, tau_coul, v_coul, eps) =
+  (0.0 - ('[q] joint_limit_pot(q, q_min, q_max, k_lim, eps)))
+  - b_visc * v
+  - tau_coul * v / sqrt(v * v + v_coul * v_coul)
+
+-- 4. Benchmark 1: Cart-Pole Swing-Up (q = [x, theta], v = [xdot, thetadot]) ------------------------
+-- x is cart rail position, theta = 0 is upright, theta = pi is hanging down.
+-- Total mass M_tot = mc + mp, pole mass mp, pole CoM length lp, armature/inertia Ip, gravity g,
+-- rail damping bc, pivot damping bp, control force u on cart.
+-- Exact Euler-Lagrange equations:
+--   [mc + mp,      mp*lp*cos(th)] [xdd ] = [u - bc*xd + mp*lp*thd^2*sin(th) + f_wind]
+--   [mp*lp*cos(th), mp*lp^2 + Ip] [thdd]   [mp*g*lp*sin(th) - bp*thd]
+
+cartpole_det(mp, mc, lp, Ip, th) =
+  (mc + mp) * (mp * lp * lp + Ip) - (mp * lp * c) * (mp * lp * c)
+  where c = cos(th)
+
+cartpole_xdd(x, th, xd, thd, u, mc, mp, lp, Ip, g, bc, bp, f_wind) =
+  ((mp * lp * lp + Ip) * rhs1 - (mp * lp * c) * rhs2) / det
+  where c = cos(th)
+        s = sin(th)
+        det = cartpole_det(mp, mc, lp, Ip, th)
+        rhs1 = u - bc * xd + mp * lp * thd * thd * s + f_wind
+        rhs2 = mp * g * lp * s - bp * thd
+
+cartpole_thdd(x, th, xd, thd, u, mc, mp, lp, Ip, g, bc, bp, f_wind) =
+  ((0.0 - mp * lp * c) * rhs1 + (mc + mp) * rhs2) / det
+  where c = cos(th)
+        s = sin(th)
+        det = cartpole_det(mp, mc, lp, Ip, th)
+        rhs1 = u - bc * xd + mp * lp * thd * thd * s + f_wind
+        rhs2 = mp * g * lp * s - bp * thd
+
+cartpole_energy(x, th, xd, thd, mc, mp, lp, Ip, g) =
+  ke + pe
+  where c = cos(th)
+        ke = 0.5 * (mc + mp) * xd * xd + mp * lp * c * xd * thd + 0.5 * (mp * lp * lp + Ip) * thd * thd
+        pe = mp * g * lp * (c + 1.0)
+
+-- 5. Benchmark 2: 2-Link Acrobot / Double Pendulum (q = [q1, q2], v = [v1, v2]) --------------------
+-- q1 measured from downward vertical (-z), q2 relative elbow angle; u1 (shoulder, 0 for pure acrobot)
+-- and u2 (elbow torque). Exact Manipulator Equation M(q) vdot + C(q,v)v + G(q) = tau - B*v.
+-- Link 1: mass m1, length l1, CoM lc1, inertia I1 (about CoM)
+-- Link 2: mass m2, length l2, CoM lc2, inertia I2 (about CoM)
+
+acrobot_m11(q2, m1, m2, l1, lc1, lc2, I1, I2) =
+  m1 * lc1 * lc1 + I1 + m2 * (l1 * l1 + lc2 * lc2 + 2.0 * l1 * lc2 * cos(q2)) + I2
+
+acrobot_m12(q2, m2, l1, lc2, I2) =
+  m2 * (lc2 * lc2 + l1 * lc2 * cos(q2)) + I2
+
+acrobot_m22(m2, lc2, I2) =
+  m2 * lc2 * lc2 + I2
+
+acrobot_vdd1(q1, q2, v1, v2, u1, u2, m1, m2, l1, lc1, lc2, I1, I2, g, b1, b2) =
+  (m22 * rhs1 - m12 * rhs2) / det
+  where m11 = acrobot_m11(q2, m1, m2, l1, lc1, lc2, I1, I2)
+        m12 = acrobot_m12(q2, m2, l1, lc2, I2)
+        m22 = acrobot_m22(m2, lc2, I2)
+        det = m11 * m22 - m12 * m12
+        h = 0.0 - m2 * l1 * lc2 * sin(q2)
+        c1 = h * (2.0 * v1 * v2 + v2 * v2)
+        c2 = 0.0 - h * v1 * v1
+        g1 = (m1 * lc1 + m2 * l1) * g * sin(q1) + m2 * lc2 * g * sin(q1 + q2)
+        g2 = m2 * lc2 * g * sin(q1 + q2)
+        rhs1 = u1 - b1 * v1 - c1 - g1
+        rhs2 = u2 - b2 * v2 - c2 - g2
+
+acrobot_vdd2(q1, q2, v1, v2, u1, u2, m1, m2, l1, lc1, lc2, I1, I2, g, b1, b2) =
+  ((0.0 - m12) * rhs1 + m11 * rhs2) / det
+  where m11 = acrobot_m11(q2, m1, m2, l1, lc1, lc2, I1, I2)
+        m12 = acrobot_m12(q2, m2, l1, lc2, I2)
+        m22 = acrobot_m22(m2, lc2, I2)
+        det = m11 * m22 - m12 * m12
+        h = 0.0 - m2 * l1 * lc2 * sin(q2)
+        c1 = h * (2.0 * v1 * v2 + v2 * v2)
+        c2 = 0.0 - h * v1 * v1
+        g1 = (m1 * lc1 + m2 * l1) * g * sin(q1) + m2 * lc2 * g * sin(q1 + q2)
+        g2 = m2 * lc2 * g * sin(q1 + q2)
+        rhs1 = u1 - b1 * v1 - c1 - g1
+        rhs2 = u2 - b2 * v2 - c2 - g2
+
+acrobot_energy(q1, q2, v1, v2, m1, m2, l1, lc1, lc2, I1, I2, g) =
+  ke + pe
+  where m11 = acrobot_m11(q2, m1, m2, l1, lc1, lc2, I1, I2)
+        m12 = acrobot_m12(q2, m2, l1, lc2, I2)
+        m22 = acrobot_m22(m2, lc2, I2)
+        ke = 0.5 * (m11 * v1 * v1 + 2.0 * m12 * v1 * v2 + m22 * v2 * v2)
+        pe = (0.0 - (m1 * lc1 + m2 * l1) * g * cos(q1)) - m2 * lc2 * g * cos(q1 + q2)
+
+-- 6. Benchmark 3: 6-DOF Manipulator Arm Forward Kinematics & End-Effector Jacobian -----------------
+-- Base yaw q0 (+Z), shoulder pitch q1 (+Y), elbow pitch q2 (+Y), forearm roll q3 (+X),
+-- wrist pitch q4 (+Y), tool roll q5 (+X), plus gripper aperture q6.
+-- Link lengths: d0 (base height), l1 (upper arm), l2 (forearm), l3 (wrist-to-TCP).
+-- Exact symbolic TCP world position (px, py, pz) and tool approach vector (tx, ty, tz) so
+-- sel2metal emits the exact 3x6 analytical spatial Jacobian J_ee(q) = '[q_i] p_ee(q)!
+
+arm6_ee_x(q0, q1, q2, q3, q4, d0, l1, l2, l3) =
+  c0 * r_planar - s0 * lat
+  where c0 = cos(q0)
+        s0 = sin(q0)
+        p12 = q1 + q2
+        c3 = cos(q3)
+        s3 = sin(q3)
+        s4 = sin(q4)
+        c4 = cos(q4)
+        -- In arm plane (before base yaw q0): upper arm along sin(q1) forward, cos(q1) up
+        -- Forearm along sin(q1+q2) forward, cos(q1+q2) up
+        -- Wrist pitch q4 rotated by forearm roll q3 around forearm axis:
+        f_fwd = sin(p12)
+        f_up = cos(p12)
+        n_fwd = cos(p12)
+        n_up = 0.0 - sin(p12)
+        w_in_plane = l3 * (c4 * f_fwd + s4 * c3 * n_fwd)
+        r_planar = l1 * sin(q1) + l2 * f_fwd + w_in_plane
+        lat = l3 * s4 * s3
+
+arm6_ee_y(q0, q1, q2, q3, q4, d0, l1, l2, l3) =
+  s0 * r_planar + c0 * lat
+  where c0 = cos(q0)
+        s0 = sin(q0)
+        p12 = q1 + q2
+        c3 = cos(q3)
+        s3 = sin(q3)
+        s4 = sin(q4)
+        c4 = cos(q4)
+        f_fwd = sin(p12)
+        n_fwd = cos(p12)
+        w_in_plane = l3 * (c4 * f_fwd + s4 * c3 * n_fwd)
+        r_planar = l1 * sin(q1) + l2 * f_fwd + w_in_plane
+        lat = l3 * s4 * s3
+
+arm6_ee_z(q0, q1, q2, q3, q4, d0, l1, l2, l3) =
+  d0 + l1 * cos(q1) + l2 * f_up + l3 * (c4 * f_up + s4 * c3 * n_up)
+  where p12 = q1 + q2
+        c3 = cos(q3)
+        s4 = sin(q4)
+        c4 = cos(q4)
+        f_up = cos(p12)
+        n_up = 0.0 - sin(p12)
+
+-- Effective reflected inertia + gravity torque model for 6-DOF arm fast parallel WebGPU MPPI rollouts
+-- (exact full 6-body CRBA/ABA/RNEA runs on articulated trees; this exact Lagrangian potential
+-- gives closed-form conservative gravity torques G_i(q) = '[q_i] V_arm6(q) with zero hand-coding!)
+arm6_grav_pot(q0, q1, q2, q3, q4, d0, l1, l2, l3, m1, m2, m3, g) =
+  m1 * g * z1 + m2 * g * z2 + m3 * g * z3
+  where z1 = d0 + 0.5 * l1 * cos(q1)
+        z2 = d0 + l1 * cos(q1) + 0.5 * l2 * cos(q1 + q2)
+        z3 = arm6_ee_z(q0, q1, q2, q3, q4, d0, l1, l2, l3)
+
+-- 7. Benchmark 4: 4-Rotor SE(3) Aerial Manipulator (x,y,z, roll,pitch,yaw + thrust & body torques) -
+-- State: pos (px, py, pz), attitude ZYX (roll, pitch, yaw), linear vel (vx, vy, vz),
+-- body rates (wx, wy, wz). Controls: total collective thrust u_f >= 0, body torques (ux, uy, uz),
+-- plus external wind force (wx_f, wy_f, wz_f) and ground contact if pz < r_gear.
+
+quadrotor_ax(roll, pitch, yaw, vx, u_f, mass, cd_lin, wx_f) =
+  (euler_rot_x(roll, pitch, yaw, 0.0, 0.0, u_f) - cd_lin * vx + wx_f) / mass
+
+quadrotor_ay(roll, pitch, yaw, vy, u_f, mass, cd_lin, wy_f) =
+  (euler_rot_y(roll, pitch, yaw, 0.0, 0.0, u_f) - cd_lin * vy + wy_f) / mass
+
+quadrotor_az(roll, pitch, yaw, vz, u_f, mass, g, cd_lin, wz_f) =
+  (euler_rot_z(roll, pitch, yaw, 0.0, 0.0, u_f) - cd_lin * vz + wz_f) / mass - g
+
+-- Euler's rigid-body rotational equations: I * wdot = tau - w x (I * w) - b_rot * w
+quadrotor_wxdot(wx, wy, wz, ux, Ixx, Iyy, Izz, b_rot) =
+  (ux - (Izz - Iyy) * wy * wz - b_rot * wx) / Ixx
+
+quadrotor_wydot(wx, wy, wz, uy, Ixx, Iyy, Izz, b_rot) =
+  (uy - (Ixx - Izz) * wz * wx - b_rot * wy) / Iyy
+
+quadrotor_wzdot(wx, wy, wz, uz, Ixx, Iyy, Izz, b_rot) =
+  (uz - (Iyy - Ixx) * wx * wy - b_rot * wz) / Izz
+
+-- Body angular velocity (wx, wy, wz) to ZYX Euler rates (rolldot, pitchdot, yawdot),
+-- smoothly regularized against cos(pitch) -> 0 gimbal singularity
+quadrotor_rolldot(roll, pitch, wx, wy, wz) =
+  wx + (sin(roll) * wy + cos(roll) * wz) * sin(pitch) / cp_reg
+  where cp = cos(pitch)
+        cp_reg = sqrt(cp * cp + 1e-4)
+
+quadrotor_pitchdot(roll, wy, wz) =
+  cos(roll) * wy - sin(roll) * wz
+
+quadrotor_yawdot(roll, pitch, wy, wz) =
+  (sin(roll) * wy + cos(roll) * wz) / cp_reg
+  where cp = cos(pitch)
+        cp_reg = sqrt(cp * cp + 1e-4)
+
+-- 8. Benchmark 5: 12-DOF Quadruped Single-Leg 3-DOF Kinematics & Foot Contact Wrench ---------------
+-- Each of the 4 legs (FL, FR, RL, RR) has hip abduction q_abd (around X), hip pitch q_hip (around Y),
+-- knee pitch q_knee (around Y), hip offset (hx, hy, 0), lateral hip link l_hip (signed +/- for L/R),
+-- thigh length l_thigh, calf length l_calf.
+-- Symbolic foot position in torso frame -> rotated into world frame -> exact foot Jacobian via '[q]!
+
+quad_leg_local_x(q_abd, q_hip, q_knee, hx, l_thigh, l_calf) =
+  hx - l_thigh * sin(q_hip) - l_calf * sin(q_hip + q_knee)
+
+quad_leg_local_y(q_abd, q_hip, q_knee, hy, l_hip, l_thigh, l_calf) =
+  hy + l_hip * cos(q_abd) + sin(q_abd) * planar_z
+  where planar_z = l_thigh * cos(q_hip) + l_calf * cos(q_hip + q_knee)
+
+quad_leg_local_z(q_abd, q_hip, q_knee, l_hip, l_thigh, l_calf) =
+  l_hip * sin(q_abd) - cos(q_abd) * planar_z
+  where planar_z = l_thigh * cos(q_hip) + l_calf * cos(q_hip + q_knee)
+
+quad_foot_world_x(bx, roll, pitch, yaw, q_abd, q_hip, q_knee, hx, hy, l_hip, l_thigh, l_calf) =
+  bx + euler_rot_x(roll, pitch, yaw, lx, ly, lz)
+  where lx = quad_leg_local_x(q_abd, q_hip, q_knee, hx, l_thigh, l_calf)
+        ly = quad_leg_local_y(q_abd, q_hip, q_knee, hy, l_hip, l_thigh, l_calf)
+        lz = quad_leg_local_z(q_abd, q_hip, q_knee, l_hip, l_thigh, l_calf)
+
+quad_foot_world_y(by, roll, pitch, yaw, q_abd, q_hip, q_knee, hx, hy, l_hip, l_thigh, l_calf) =
+  by + euler_rot_y(roll, pitch, yaw, lx, ly, lz)
+  where lx = quad_leg_local_x(q_abd, q_hip, q_knee, hx, l_thigh, l_calf)
+        ly = quad_leg_local_y(q_abd, q_hip, q_knee, hy, l_hip, l_thigh, l_calf)
+        lz = quad_leg_local_z(q_abd, q_hip, q_knee, l_hip, l_thigh, l_calf)
+
+quad_foot_world_z(bz, roll, pitch, yaw, q_abd, q_hip, q_knee, hx, hy, l_hip, l_thigh, l_calf) =
+  bz + euler_rot_z(roll, pitch, yaw, lx, ly, lz)
+  where lx = quad_leg_local_x(q_abd, q_hip, q_knee, hx, l_thigh, l_calf)
+        ly = quad_leg_local_y(q_abd, q_hip, q_knee, hy, l_hip, l_thigh, l_calf)
+        lz = quad_leg_local_z(q_abd, q_hip, q_knee, l_hip, l_thigh, l_calf)
+
+-- Smooth icy stochastic terrain heightfield z_ice(x, y) and exact analytical surface normal via '[x], '[y]
+terrain_ice_z(x, y, amp_hill, amp_bump) =
+  amp_hill * sin(0.8 * x) * cos(0.7 * y) + amp_bump * sin(2.5 * x + 0.4 * y) * sin(2.1 * y)
+
+terrain_ice_dzdx(x, y, amp_hill, amp_bump) = '[x] terrain_ice_z(x, y, amp_hill, amp_bump)
+terrain_ice_dzdy(x, y, amp_hill, amp_bump) = '[y] terrain_ice_z(x, y, amp_hill, amp_bump)

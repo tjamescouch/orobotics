@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8"><title>orobotics headless workbench referee</title>
+<iframe id="page" style="width:1360px;height:840px;border:0"></iframe>
+<script type="module">
+const out = {errors: [], presets: {}, cameraClamped: true, purePixelHonest: false};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const frame = document.getElementById('page');
+
+try {
+  const loaded = new Promise(r => { frame.onload = r; });
+  frame.src = '/viewer/index.html';
+  await loaded;
+
+  const W = frame.contentWindow;
+  const D = frame.contentDocument;
+  const origErr = W.console.error;
+  W.console.error = (...a) => { out.errors.push(a.join(' ')); origErr.apply(W.console, a); };
+  W.addEventListener('error', e => out.errors.push(e.message));
+  W.addEventListener('unhandledrejection', e => out.errors.push(String(e.reason)));
+
+  await sleep(360);
+  const api = W.__OROBOTICS__;
+  if (!api) throw new Error('window.__OROBOTICS__ missing');
+
+  // 1. Frame 1 rendered immediately without stalling; check canvas ink & pure-pixel PiP cameras
+  const vp = D.getElementById('viewport3d');
+  out.viewportSized = vp.width > 300 && vp.height > 200;
+
+  const pureObs = api.capturePureObservation();
+  const obsKeys = Object.keys(pureObs).sort();
+  out.obsKeys = obsKeys;
+  out.purePixelHonest =
+    obsKeys.join(',') === 'headRgba,proprio,wristRgba' &&
+    pureObs.wristRgba.length === 128 * 128 * 4 &&
+    pureObs.headRgba.length === 128 * 128 * 4 &&
+    !('privilegedTargetPos' in pureObs);
+
+  // 2. Drive every preset, check ARIA [data-link], [data-joint], [data-actuator], and camera clamping >= floor
+  const presetSel = D.getElementById('presetSel');
+  for (const id of ['arm6', 'cartpole', 'acrobot', 'quadrotor', 'quadruped', 'dual_vla']) {
+    presetSel.value = id;
+    presetSel.dispatchEvent(new Event('change'));
+    await sleep(130);
+
+    // Attempt aggressive downward camera pitch & zoom-in to verify strict >= floor clamping & 0.65m guard
+    api.viewport.pitch = -2.5;
+    api.viewport.distance = 0.05;
+    api.viewport.target[2] = -4.0;
+    await sleep(40);
+    const cam = api.viewport.getCameraState();
+    if (cam.eyeClearanceM < 0.05 || cam.targetClearanceM < 0.05 || cam.distance < 0.649 || cam.activeTriangles > 60000) {
+      out.cameraClamped = false;
+    }
+
+    out.presets[id] = {
+      links: D.querySelectorAll('[data-link]').length,
+      joints: D.querySelectorAll('[data-joint]').length,
+      actuators: D.querySelectorAll('[data-actuator]').length,
+      eyeClearanceM: cam.eyeClearanceM,
+      distance: cam.distance,
+      triangles: cam.activeTriangles,
+      hash: W.location.hash,
+    };
+  }
+
+  // 3. Test policy mode attribution badges (`VLA PIXEL POLICY`, `HUMAN TELEOP`, `TUBE-iLQR REFLEX`)
+  const modeSel = D.getElementById('policyModeSel');
+  const badges = {};
+  for (const m of ['mppi', 'vla', 'ilqr', 'teleop']) {
+    modeSel.value = m;
+    modeSel.dispatchEvent(new Event('change'));
+    await sleep(50);
+    badges[m] = D.getElementById('solverBadge').textContent;
+  }
+  out.badges = badges;
+
+  // 4. Test URDF refusal banner on invalid negative-mass URDF
+  D.getElementById('tabUrdfBtn').click();
+  const ed = D.getElementById('urdfEditor');
+  ed.value = '<robot name="bad"><link name="base"/><link name="arm"><inertial><mass value="-2.0"/></inertial></link><joint name="j" type="revolute"><parent link="base"/><child link="arm"/></joint></robot>';
+  D.getElementById('parseUrdfBtn').click();
+  await sleep(40);
+  out.refusalText = D.getElementById('refusalBanner').textContent;
+
+  // 5. Test WebXR tracking-loss safe hold
+  const hold = api.mapXRHandPlaneToSE3(null, null, {lastPos: [0.33, 0.11, 0.27], lastGripper: 0.4});
+  out.xrHoldSafe = hold.holdSafe === true && hold.velocityTarget.every(v => v === 0);
+} catch (err) {
+  out.fatalError = `${err.message}\n${err.stack}`;
+}
+
+await fetch('/result', {method: 'POST', body: JSON.stringify(out)});
+</script>
