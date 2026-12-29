@@ -114,6 +114,7 @@ export class RoboticsViewport3D {
   }
 
   getCameraState() {
+    this.#updateCameraAboveTerrain();
     const zTargetFloor = this.#surfaceFloorAt(this.target[0], this.target[1]);
     const zEyeFloor = this.#surfaceFloorAt(this.eye[0], this.eye[1]);
     return {
