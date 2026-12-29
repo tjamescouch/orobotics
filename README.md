@@ -4,6 +4,8 @@ Zero-backend differentiable robotics, pure-pixel embodied VLA, Itô stochastic `
 
 Live Workbench: **[https://tjamescouch.github.io/orobotics/](https://tjamescouch.github.io/orobotics/)**
 
+[![orobotics Zero-Backend WebGPU 6-DOF Pick-and-Place & Itô 2σ Belief-Tube Workbench](viewer/hero.png)](https://tjamescouch.github.io/orobotics/)
+
 Articulated rigid-body kinematics, regularized Hunt–Crossley + Coulomb frictional contact, actuator dynamics, and Itô stochastic disturbance equations are written once in `.sel` (`sel/dynamics.sel`, `sel/stochastic.sel`, `sel/reflex_rtl.sel`) and lowered AST-to-AST via `sel2metal` and `sel2rtl` into analytical Jacobians, nested Itô Hessian traces, 4,096-parallel WebGPU WGSL stochastic rollouts, Joseph-form `2σ` Fokker–Planck belief tubes, risk-sensitive tube-iLQR `1 kHz` reflex gains, and cycle-accurate IEEE 1364-2005 Verilog (`examples/reflex_rtl.v`).
 
 ## Quickstart

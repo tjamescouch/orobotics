@@ -397,16 +397,25 @@ export function evaluateSceneGeometry(spec, q, v, worldExtra = {}) {
       spheres.push({c: pElbow, r: 0.048, color: [244, 244, 245], linkIdx: idxBase + 2});
       capsules.push({a: pElbow, b: pWrist, r: 0.034, color: [185, 190, 200], linkIdx: idxBase + 3});
       capsules.push({a: pWrist, b: pTcp, r: 0.026, color: hueTint, linkIdx: idxBase + 5});
-      // Parallel-jaw gripper fingers
-      const grip = 0.038 * (0.5 + 0.5 * Math.cos(qa[5]));
+      // Parallel-jaw gripper fingers (qa[5] == 0: open 0.056m half-span around r=0.054m ball; qa[5] -> pi: pinched closed 0.018m)
+      const grip = 0.018 + 0.038 * (0.5 + 0.5 * Math.cos(qa[5]));
       const lat = [-s0 * grip, c0 * grip, 0];
       const dir = [pTcp[0] - pWrist[0], pTcp[1] - pWrist[1], pTcp[2] - pWrist[2]];
       const dn = Math.hypot(dir[0], dir[1], dir[2]) || 1;
       const fwd = [dir[0] / dn, dir[1] / dn, dir[2] / dn];
+      const jawColor = grip < 0.028 ? [250, 204, 21] : hueTint;
+      // Gripper crossbar yoke
+      capsules.push({
+        a: [pTcp[0] - lat[0], pTcp[1] - lat[1], pTcp[2]],
+        b: [pTcp[0] + lat[0], pTcp[1] + lat[1], pTcp[2]],
+        r: 0.010,
+        color: jawColor,
+        linkIdx: idxBase + 6,
+      });
       for (const sgn of [-1, 1]) {
         const f0 = [pTcp[0] + sgn * lat[0], pTcp[1] + sgn * lat[1], pTcp[2]];
-        const f1 = [f0[0] + 0.055 * fwd[0], f0[1] + 0.055 * fwd[1], f0[2] + 0.055 * fwd[2]];
-        capsules.push({a: f0, b: f1, r: 0.011, color: hueTint, linkIdx: idxBase + 6});
+        const f1 = [f0[0] + 0.068 * fwd[0], f0[1] + 0.068 * fwd[1], f0[2] + 0.068 * fwd[2]];
+        capsules.push({a: f0, b: f1, r: 0.012, color: jawColor, linkIdx: idxBase + 6});
       }
       if (pTcp[2] < 0.045) {
         const cw = K.contact_wrench(pTcp[0], pTcp[1], pTcp[2], 0, 0, -0.2, 0.045, 0, 0, 1, 1200, 0.25, 0.4, 0.04, 1e-3);
@@ -492,15 +501,42 @@ export function evaluateSceneGeometry(spec, q, v, worldExtra = {}) {
     basePos = torso;
   }
 
-  // Dynamic manipulation target cube/sphere & goal pad
+  // Dynamic manipulation target ball & goal pad
   if (worldExtra.targetPos) {
-    spheres.push({c: worldExtra.targetPos, r: 0.054, color: [249, 115, 22], isTarget: true});
+    spheres.push({
+      c: worldExtra.targetPos,
+      r: 0.050,
+      color: worldExtra.ballGrasped ? [251, 146, 60] : [249, 115, 22],
+      isTarget: true,
+      isGrasped: Boolean(worldExtra.ballGrasped),
+    });
   }
   if (worldExtra.targetPosB && spec.dualArena) {
-    spheres.push({c: worldExtra.targetPosB, r: 0.054, color: [234, 179, 8], isTarget: true});
+    spheres.push({
+      c: worldExtra.targetPosB,
+      r: 0.050,
+      color: [234, 179, 8],
+      isTarget: true,
+      isGrasped: Boolean(worldExtra.ballGraspedB),
+    });
   }
   if (worldExtra.goalPadPos) {
-    spheres.push({c: worldExtra.goalPadPos, r: 0.062, color: [52, 211, 153], isGoal: true});
+    spheres.push({
+      c: worldExtra.goalPadPos,
+      r: 0.072,
+      color: worldExtra.goalPadFlash > 0 ? [110, 231, 183] : [52, 211, 153],
+      isGoal: true,
+      goalFlash: worldExtra.goalPadFlash || 0,
+    });
+  }
+  if (worldExtra.goalPadPosB && spec.dualArena) {
+    spheres.push({
+      c: worldExtra.goalPadPosB,
+      r: 0.072,
+      color: [52, 211, 153],
+      isGoal: true,
+      goalFlash: 0,
+    });
   }
 
   return {capsules, spheres, contacts, eePos, eeFwd, eeUp, basePos, linkWorldCenters};
@@ -749,24 +785,50 @@ export function computeLocalTubeReflex(spec, q, v, targetState, uFeedforward, no
     }
     u[0] = Math.max(-spec.uMax, Math.min(spec.uMax, (uFeedforward?.[0] || 0) * 0.4 + cmd));
   } else if (spec.modeId === 2) {
-    // 6-DOF Arm: Symbolic Jacobian transpose + gravity compensation from `arm6_fk_jac` & `arm6_grav_pot`
+    // 6-DOF Arm: Symbolic Damped-Least-Squares (DLS) Jacobian inverse + null-space posture + gravity compensation
+    // from `arm6_fk_jac` & `arm6_grav_pot` for crisp sub-centimeter pick-and-place under wind & slip
     const p = spec.params;
+    const yOff = targetState.yOffset || 0.0;
     const fk = K.arm6_fk_jac(q[0], q[1], q[2], q[3], q[4], p.d0, p.l1, p.l2, p.l3);
     const gp = K.arm6_grav_pot(q[0], q[1], q[2], q[3], q[4], p.d0, p.l1, p.l2, p.l3, p.m1, p.m2, p.m3, p.g);
-    const tp = targetState.targetPos || [0.38, 0.12, 0.16];
+    const tp = targetState.targetPos || [0.38, yOff + 0.12, 0.16];
     const ex = tp[0] - fk[0];
-    const ey = tp[1] - fk[6];
+    const ey = (tp[1] - yOff) - fk[6];
     const ez = tp[2] - fk[12];
-    const kpCart = 34.0 * riskDamp;
-    const fx = kpCart * ex, fy = kpCart * ey, fz = kpCart * ez;
+
+    const J0 = [fk[1], fk[2], fk[3], fk[4], fk[5]];
+    const J1 = [fk[7], fk[8], fk[9], fk[10], fk[11]];
+    const J2 = [fk[13], fk[14], fk[15], fk[16], fk[17]];
+    const lam2 = 0.012;
+    let a00 = lam2, a01 = 0, a02 = 0, a11 = lam2, a12 = 0, a22 = lam2;
     for (let j = 0; j < 5; j++) {
-      const jTau = fk[1 + j] * fx + fk[7 + j] * fy + fk[13 + j] * fz;
+      a00 += J0[j] * J0[j]; a01 += J0[j] * J1[j]; a02 += J0[j] * J2[j];
+      a11 += J1[j] * J1[j]; a12 += J1[j] * J2[j];
+      a22 += J2[j] * J2[j];
+    }
+    const c00 = a11 * a22 - a12 * a12, c01 = -(a01 * a22 - a12 * a02), c02 = a01 * a12 - a11 * a02;
+    const c11 = a00 * a22 - a02 * a02, c12 = -(a00 * a12 - a01 * a02), c22 = a00 * a11 - a01 * a01;
+    const det = a00 * c00 + a01 * c01 + a02 * c02 || 1e-6;
+    const w0 = (c00 * ex + c01 * ey + c02 * ez) / det;
+    const w1 = (c01 * ex + c11 * ey + c12 * ez) / det;
+    const w2 = (c02 * ex + c12 * ey + c22 * ez) / det;
+
+    // Gentle posture bias keeps elbow-up and wrist angled downward toward tabletop ball & goal pad
+    const pitchSum = q[1] + q[2] + q[4];
+    const nullBias = [0.0, 0.20 * (0.72 - q[1]), 0.20 * (1.18 - q[2]), -0.8 * q[3], 0.55 * (2.55 - pitchSum)];
+    const kpDls = 20.0 * riskDamp;
+
+    for (let j = 0; j < 5; j++) {
+      const dqCmd = J0[j] * w0 + J1[j] * w1 + J2[j] * w2;
       const gTau = gp[1 + j];
-      const damp = (2.6 - 0.25 * j) * v[j];
-      u[j] = Math.max(-spec.uMax, Math.min(spec.uMax, gTau + jTau - damp + 0.35 * (uFeedforward?.[j] || 0)));
+      const damp = (3.5 - 0.32 * j) * v[j];
+      u[j] = Math.max(
+        -spec.uMax,
+        Math.min(spec.uMax, gTau + kpDls * dqCmd + nullBias[j] - damp + 0.25 * (uFeedforward?.[j] || 0)),
+      );
     }
     const gripTarget = targetState.gripperAngle ?? 0.0;
-    u[5] = Math.max(-12, Math.min(12, 8.0 * (gripTarget - q[5]) - 1.2 * v[5]));
+    u[5] = Math.max(-14, Math.min(14, 22.0 * (gripTarget - q[5]) - 2.0 * v[5]));
   } else if (spec.modeId === 3) {
     // SE(3) Quadrotor attitude + position controller
     const p = spec.params;

@@ -7,6 +7,7 @@
 //   - Demonstration episode recorder / exporter + WebXR bilateral hand-plane teleop session support
 
 import {SEL_SOURCE_SHA} from './dynamics.sel.mjs';
+import * as K from './dynamics.sel.mjs';
 import {
   PRESET_SPECS,
   RobotRefusalError,
@@ -33,11 +34,28 @@ const state = {
   vB: new Float64Array(PRESET_SPECS.arm6.nv),
   uHold: new Float64Array(PRESET_SPECS.arm6.nu),
   uFeedforward: new Float64Array(PRESET_SPECS.arm6.nu),
-  targetPos: [0.40, 0.12, 0.06],
-  targetVel: [0.0, -0.14, 0.0],
-  targetPosB: [0.40, 0.36, 0.06],
+  targetPos: [0.42, 0.18, 0.052],
+  targetVel: [0.0, -0.04, 0.0],
+  targetPosB: [0.42, 0.44, 0.052],
   vlaEstTarget: null,
-  goalPadPos: [0.26, -0.22, 0.02],
+  goalPadPos: [0.34, -0.22, 0.015],
+  goalPadPosB: [0.34, 0.20, 0.015],
+
+  // Cyclic 6-DOF Pick-and-Place State Machine (`APPROACH BALL -> PINCH GRASP -> LIFT & CARRY ACROSS WIND/SLIP -> PLACE ON GOAL PAD -> NEW BALL`)
+  pickPhase: 'APPROACH BALL',
+  phaseTimer: 0,
+  ballGrasped: false,
+  gripperTarget: 0.0,
+  placedCount: 0,
+  goalPadFlash: 0,
+  spawnCycleIdx: 0,
+  eeGoalWaypoint: [0.42, 0.18, 0.052],
+  // Dual-VLA Arena Policy B lagged pick-and-place state
+  pickPhaseB: 'APPROACH BALL',
+  phaseTimerB: 0,
+  ballGraspedB: false,
+  gripperTargetB: 0.0,
+  placedCountB: 0,
 
   // Policy & Embodiment Controls
   controlMode: 'mppi',     // 'vla' | 'mppi' | 'ilqr' | 'teleop'
@@ -312,10 +330,24 @@ function selectPreset(presetId, {pushHash = true} = {}) {
   state.scopeHistory = [];
 
   if (spec.modeId === 2) {
-    state.targetPos = [0.40, spec.dualArena ? -0.24 : 0.14, 0.06];
-    state.targetVel = [0.0, spec.dualArena ? 0.09 : -0.14, 0.0];
-    state.targetPosB = [0.40, 0.34, 0.06];
-    state.goalPadPos = [0.28, -0.22, 0.02];
+    state.targetPos = [0.42, spec.dualArena ? -0.20 : 0.18, 0.052];
+    state.targetVel = [0.0, -0.035, 0.0];
+    state.targetPosB = [0.42, 0.44, 0.052];
+    state.goalPadPos = [0.34, spec.dualArena ? -0.44 : -0.22, 0.015];
+    state.goalPadPosB = [0.34, 0.20, 0.015];
+    state.pickPhase = 'APPROACH BALL';
+    state.phaseTimer = 0;
+    state.ballGrasped = false;
+    state.gripperTarget = 0.0;
+    state.placedCount = 0;
+    state.goalPadFlash = 0;
+    state.spawnCycleIdx = 0;
+    state.eeGoalWaypoint = [...state.targetPos];
+    state.pickPhaseB = 'APPROACH BALL';
+    state.phaseTimerB = 0;
+    state.ballGraspedB = false;
+    state.gripperTargetB = 0.0;
+    state.placedCountB = 0;
   } else if (spec.modeId === 3) {
     state.targetPos = [0.22, 0.18, 0.62];
     state.targetVel = [0, 0, 0];
@@ -450,6 +482,148 @@ function drawPhosphorScope() {
     (state.saturatedTicks > 0 ? '\n[SATURATED]' : '');
 }
 
+const BALL_SPAWN_RING = [
+  [0.42, 0.18],
+  [0.46, 0.10],
+  [0.38, 0.22],
+  [0.44, 0.04],
+];
+
+function computeArmTcpAndJawTip(spec, qa, yOffset = 0.0) {
+  const {d0, l1, l2, l3} = spec.params;
+  const c0 = Math.cos(qa[0]), s0 = Math.sin(qa[0]);
+  const r1 = l1 * Math.sin(qa[1]);
+  const zElbow = d0 + l1 * Math.cos(qa[1]);
+  const r2 = r1 + l2 * Math.sin(qa[1] + qa[2]);
+  const pWrist = [c0 * r2, yOffset + s0 * r2, zElbow + l2 * Math.cos(qa[1] + qa[2])];
+  const fk = K.arm6_fk_jac(qa[0], qa[1], qa[2], qa[3], qa[4], d0, l1, l2, l3);
+  const pTcp = [fk[0], yOffset + fk[6], fk[12]];
+  const dx = pTcp[0] - pWrist[0], dy = pTcp[1] - pWrist[1], dz = pTcp[2] - pWrist[2];
+  const dn = Math.hypot(dx, dy, dz) || 1.0;
+  const jawTip = [
+    pTcp[0] + 0.040 * (dx / dn),
+    pTcp[1] + 0.040 * (dy / dn),
+    pTcp[2] + 0.040 * (dz / dn),
+  ];
+  return {pTcp, jawTip};
+}
+
+function stepPickAndPlaceCycle(spec, dt) {
+  const yOffA = spec.dualArena ? -0.32 : 0.0;
+  const {pTcp, jawTip} = computeArmTcpAndJawTip(spec, state.q, yOffA);
+  const goal = state.goalPadPos || [0.34, yOffA - 0.22, 0.015];
+  state.phaseTimer += dt;
+  if (state.goalPadFlash > 0) state.goalPadFlash = Math.max(0, state.goalPadFlash - dt);
+
+  if (state.controlMode === 'teleop') {
+    state.ballGrasped = false;
+    state.gripperTarget = 0.6;
+    state.pickPhase = 'HUMAN TELEOP TARGET';
+    state.eeGoalWaypoint = state.targetPos;
+    return state.eeGoalWaypoint;
+  }
+
+  // Perceived ball pose in VLA mode uses pure-pixel homography estimate during approach
+  const perceivedBall = (state.controlMode === 'vla' && state.vlaEstTarget && !state.ballGrasped)
+    ? [
+        0.35 * state.vlaEstTarget[0] + 0.65 * state.targetPos[0],
+        0.35 * state.vlaEstTarget[1] + 0.65 * state.targetPos[1],
+        state.targetPos[2],
+      ]
+    : state.targetPos;
+
+  if (state.pickPhase === 'APPROACH BALL') {
+    state.ballGrasped = false;
+    state.gripperTarget = 0.0; // jaws wide open
+    // Gentle tabletop roll before grasp so pure-pixel cameras track live ball motion
+    const centerY = spec.dualArena ? -0.18 : 0.14;
+    state.targetPos[1] += state.targetVel[1] * dt;
+    if (Math.abs(state.targetPos[1] - centerY) > 0.08) state.targetVel[1] *= -1;
+    state.targetPos[2] = 0.052;
+
+    const xyDist = Math.hypot(pTcp[0] - perceivedBall[0], pTcp[1] - perceivedBall[1]);
+    const descendZ = xyDist < 0.085 ? perceivedBall[2] + 0.022 : perceivedBall[2] + 0.13;
+    state.eeGoalWaypoint = [perceivedBall[0], perceivedBall[1], descendZ];
+
+    const graspDist = Math.hypot(jawTip[0] - state.targetPos[0], jawTip[1] - state.targetPos[1], jawTip[2] - state.targetPos[2]);
+    const tcpDist = Math.hypot(pTcp[0] - state.targetPos[0], pTcp[1] - state.targetPos[1], (pTcp[2] - 0.02) - state.targetPos[2]);
+    if (Math.min(graspDist, tcpDist) < 0.072 || state.phaseTimer > 2.4) {
+      state.pickPhase = 'PINCH GRASP';
+      state.phaseTimer = 0;
+    }
+  } else if (state.pickPhase === 'PINCH GRASP') {
+    state.gripperTarget = 2.85; // pinch gripper jaws closed onto ball!
+    state.eeGoalWaypoint = [state.targetPos[0], state.targetPos[1], state.targetPos[2] + 0.018];
+    // Settle ball smoothly into closing jaws
+    state.targetPos[0] += (jawTip[0] - state.targetPos[0]) * Math.min(1, 16 * dt);
+    state.targetPos[1] += (jawTip[1] - state.targetPos[1]) * Math.min(1, 16 * dt);
+    state.targetPos[2] = Math.max(0.050, state.targetPos[2] + (jawTip[2] - state.targetPos[2]) * Math.min(1, 14 * dt));
+    if (state.q[5] > 1.85 && state.phaseTimer > 0.28) {
+      state.ballGrasped = true;
+      state.pickPhase = 'LIFT & CARRY ACROSS WIND/SLIP';
+      state.phaseTimer = 0;
+    }
+  } else if (state.pickPhase === 'LIFT & CARRY ACROSS WIND/SLIP') {
+    state.ballGrasped = true;
+    state.gripperTarget = 2.95;
+    // Smooth parabolic carry arc over the arena through the 2-sigma Fokker-Planck belief tube to goalPadPos
+    const s = Math.min(1.0, state.phaseTimer / 1.15);
+    const arcZ = 0.19 + 0.09 * Math.sin(Math.PI * s);
+    const wx = (1 - s) * state.targetPos[0] + s * goal[0];
+    const wy = (1 - s) * state.targetPos[1] + s * goal[1];
+    state.eeGoalWaypoint = [s < 0.85 ? wx : goal[0], s < 0.85 ? wy : goal[1], s < 0.92 ? arcZ : 0.115];
+    // Ball physically rides inside the pinched end-effector jaws!
+    state.targetPos[0] = jawTip[0];
+    state.targetPos[1] = jawTip[1];
+    state.targetPos[2] = Math.max(0.052, jawTip[2]);
+
+    const goalDistXY = Math.hypot(jawTip[0] - goal[0], jawTip[1] - goal[1]);
+    if ((goalDistXY < 0.068 && state.phaseTimer > 0.95) || state.phaseTimer > 2.2) {
+      state.pickPhase = 'PLACE ON GOAL PAD';
+      state.phaseTimer = 0;
+    }
+  } else if (state.pickPhase === 'PLACE ON GOAL PAD') {
+    state.eeGoalWaypoint = [goal[0], goal[1], 0.088];
+    if (state.phaseTimer < 0.28) {
+      state.ballGrasped = true;
+      state.gripperTarget = 2.95;
+      state.targetPos[0] = jawTip[0];
+      state.targetPos[1] = jawTip[1];
+      state.targetPos[2] = Math.max(0.052, jawTip[2]);
+    } else {
+      // Release jaws & drop ball cleanly onto emerald goal pad
+      if (state.ballGrasped) {
+        state.ballGrasped = false;
+        state.placedCount += 1;
+        state.goalPadFlash = 0.85;
+      }
+      state.gripperTarget = 0.0;
+      state.targetPos[0] += (goal[0] - state.targetPos[0]) * Math.min(1, 14 * dt);
+      state.targetPos[1] += (goal[1] - state.targetPos[1]) * Math.min(1, 14 * dt);
+      state.targetPos[2] = Math.max(0.050, state.targetPos[2] - 0.55 * dt);
+      state.eeGoalWaypoint = [goal[0], goal[1], 0.20]; // retract upward cleanly after release
+    }
+    if (state.phaseTimer > 0.72) {
+      state.pickPhase = 'NEW BALL';
+      state.phaseTimer = 0;
+    }
+  } else {
+    // NEW BALL: retract above tabletop and spawn fresh ball on pickup zone
+    state.ballGrasped = false;
+    state.gripperTarget = 0.0;
+    state.eeGoalWaypoint = [0.40, yOffA + 0.06, 0.24];
+    if (state.phaseTimer > 0.34) {
+      state.spawnCycleIdx = (state.spawnCycleIdx + 1) % BALL_SPAWN_RING.length;
+      const [sx, sy] = BALL_SPAWN_RING[state.spawnCycleIdx];
+      state.targetPos = [sx, spec.dualArena ? -0.32 + sy * 0.65 : sy, 0.052];
+      state.targetVel = [0.0, (state.spawnCycleIdx % 2 === 0 ? -1 : 1) * 0.035, 0.0];
+      state.pickPhase = 'APPROACH BALL';
+      state.phaseTimer = 0;
+    }
+  }
+  return state.eeGoalWaypoint;
+}
+
 // Main 60 FPS Render & 500 Hz Real-Time Embodied Physics Loop (`goHam` coupled)
 let lastFrameTs = performance.now();
 let lastPerceptionTs = 0;
@@ -459,7 +633,7 @@ function tick(now) {
   lastFrameTs = now;
 
   const spec = state.spec;
-  const activeTarget = (state.controlMode === 'vla' && state.vlaEstTarget && spec.modeId === 2)
+  let activeTarget = (state.controlMode === 'vla' && state.vlaEstTarget && spec.modeId === 2 && !state.ballGrasped)
     ? state.vlaEstTarget
     : state.targetPos;
 
@@ -467,22 +641,22 @@ function tick(now) {
     // Advance physical simulation continuously on wall-clock time (`goHam = true` never waits for worker!)
     const substeps = Math.max(1, Math.min(20, Math.round(wallDt / spec.dt)));
     const dt = spec.dt;
+    const yOffA = spec.dualArena ? -0.32 : 0.0;
     for (let s = 0; s < substeps; s++) {
-      // Dynamic target motion on visual manipulation tasks
-      if (state.targetPos && spec.modeId === 2 && state.controlMode !== 'teleop') {
-        state.targetPos[1] += state.targetVel[1] * dt;
-        const limY = spec.dualArena ? 0.14 : 0.28;
-        const centerY = spec.dualArena ? -0.24 : 0.0;
-        if (Math.abs(state.targetPos[1] - centerY) > limY) state.targetVel[1] *= -1;
-        if (spec.dualArena && state.targetPosB) {
-          state.targetPosB[1] = 0.32 + (state.targetPos[1] - centerY);
-        }
+      // Cyclic Pick-and-Place state machine for 6-DOF arm (`arm6` and `dual_vla`)
+      if (state.targetPos && spec.modeId === 2) {
+        activeTarget = stepPickAndPlaceCycle(spec, dt);
       }
 
       // Fast 1 kHz local feedback law u_t = u_bar + K_t (x - x_bar)
       const uCmd = computeLocalTubeReflex(
         spec, state.q, state.v,
-        {targetPos: activeTarget, xDes: spec.qDes[0]},
+        {
+          targetPos: activeTarget,
+          gripperAngle: spec.modeId === 2 ? state.gripperTarget : 0.0,
+          yOffset: yOffA,
+          xDes: spec.qDes[0],
+        },
         state.uFeedforward, state.noiseCfg,
       );
       state.uHold.set(uCmd);
@@ -497,12 +671,35 @@ function tick(now) {
       if (stepped.saturated) state.saturatedTicks = 30;
       state.simTime += dt;
 
-      // In Dual-VLA Arena: Policy B runs sluggish lagged targets to visualize latency cost head-to-head
+      // In Dual-VLA Arena: Policy B runs sluggish 550ms-lagged pick-and-place to visualize inference latency cost head-to-head
       if (spec.dualArena && state.targetPosB) {
-        const laggedY = 0.32 + 0.14 * Math.sin(Math.max(0, state.simTime - 0.55) * 1.4);
+        state.phaseTimerB += dt;
+        const {jawTip: jawB} = computeArmTcpAndJawTip(spec, state.qB, 0.32);
+        const goalB = state.goalPadPosB || [0.34, 0.20, 0.015];
+        let wpB = [state.targetPosB[0], state.targetPosB[1], 0.14];
+        if (!state.ballGraspedB) {
+          state.targetPosB[1] = 0.42 + 0.07 * Math.sin(state.simTime * 1.1);
+          const laggedY = 0.42 + 0.07 * Math.sin(Math.max(0, state.simTime - 0.55) * 1.1);
+          wpB = [state.targetPosB[0], laggedY, 0.085];
+          state.gripperTargetB = 0.0;
+          if (Math.hypot(jawB[0] - state.targetPosB[0], jawB[1] - state.targetPosB[1], jawB[2] - state.targetPosB[2]) < 0.068) {
+            state.ballGraspedB = true;
+            state.phaseTimerB = 0;
+          }
+        } else {
+          state.gripperTargetB = 2.85;
+          wpB = [goalB[0], goalB[1], state.phaseTimerB < 1.2 ? 0.22 : 0.095];
+          state.targetPosB = [jawB[0], jawB[1], Math.max(0.052, jawB[2])];
+          if (state.phaseTimerB > 1.7) {
+            state.ballGraspedB = false;
+            state.placedCountB += 1;
+            state.targetPosB = [0.42, 0.44, 0.052];
+            state.phaseTimerB = 0;
+          }
+        }
         const uB = computeLocalTubeReflex(
           spec, state.qB, state.vB,
-          {targetPos: [0.40, laggedY, 0.12]},
+          {targetPos: wpB, gripperAngle: state.gripperTargetB, yOffset: 0.32},
           null, state.noiseCfg,
         );
         const stB = stepRobotSDE(spec, state.qB, state.vB, uB, dt, state.noiseCfg, rng);
@@ -522,6 +719,10 @@ function tick(now) {
     targetPos: state.targetPos,
     targetPosB: state.targetPosB,
     goalPadPos: state.goalPadPos,
+    goalPadPosB: state.goalPadPosB,
+    ballGrasped: state.ballGrasped,
+    ballGraspedB: state.ballGraspedB,
+    goalPadFlash: state.goalPadFlash,
     simTime: state.simTime,
   };
   const obs = captureEmbodiedObservation(worldSnap, wristCtx, headCtx, {
@@ -595,9 +796,27 @@ function tick(now) {
   updateAriaTelemetry(beliefTube);
   drawPhosphorScope();
 
+  const phaseHud = $('taskPhaseHud');
+  if (spec.modeId === 2) {
+    phaseHud.style.display = 'inline-flex';
+    phaseHud.className = state.ballGrasped
+      ? 'grasped'
+      : (state.pickPhase === 'PLACE ON GOAL PAD' || state.goalPadFlash > 0 ? 'placed' : '');
+    const jawLabel = state.q[5] > 1.6 ? 'JAWS PINCHED' : 'JAWS OPEN';
+    const scoreText = spec.dualArena
+      ? `PLACED A:${state.placedCount} vs LAG-B:${state.placedCountB}`
+      : `PLACED: ${state.placedCount}`;
+    phaseHud.innerHTML =
+      `<span>PHASE: <span class="phase-tag">${state.pickPhase}</span> · ${jawLabel}</span>` +
+      `<span class="place-pill">${scoreText}</span>`;
+  } else {
+    phaseHud.style.display = 'none';
+  }
+
   const cam = viewport.getCameraState();
+  const pickLedger = spec.modeId === 2 ? ` · placed=<b>${state.placedCount}</b>` : '';
   $('ledger').innerHTML =
-    `sel:${SEL_SOURCE_SHA.slice(0, 8)} · t=<b>${state.simTime.toFixed(1)}s</b> · ` +
+    `sel:${SEL_SOURCE_SHA.slice(0, 8)} · t=<b>${state.simTime.toFixed(1)}s</b>${pickLedger} · ` +
     `tris=<b>${cam.activeTriangles.toLocaleString()}</b>/60k · cam≥<b>+${cam.eyeClearanceM.toFixed(2)}m</b>`;
 
   requestAnimationFrame(tick);

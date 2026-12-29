@@ -85,6 +85,28 @@ try {
   // 5. Test WebXR tracking-loss safe hold
   const hold = api.mapXRHandPlaneToSE3(null, null, {lastPos: [0.33, 0.11, 0.27], lastGripper: 0.4});
   out.xrHoldSafe = hold.holdSafe === true && hold.velocityTarget.every(v => v === 0);
+
+  // 6. Verify 6-DOF arm cyclic Pick-and-Place state machine visibly grasps, lifts, carries, and places the ball!
+  modeSel.value = 'mppi';
+  modeSel.dispatchEvent(new Event('change'));
+  presetSel.value = 'arm6';
+  presetSel.dispatchEvent(new Event('change'));
+  const seenPhases = new Set([api.state.pickPhase]);
+  let maxBallZ = api.state.targetPos[2];
+  let maxJawAngle = api.state.q[5];
+  for (let k = 0; k < 48 && api.state.placedCount < 1; k++) {
+    await sleep(90);
+    seenPhases.add(api.state.pickPhase);
+    if (api.state.targetPos) maxBallZ = Math.max(maxBallZ, api.state.targetPos[2]);
+    maxJawAngle = Math.max(maxJawAngle, api.state.q[5]);
+  }
+  out.pickAndPlace = {
+    phases: [...seenPhases],
+    maxBallZ,
+    maxJawAngle,
+    placedCount: api.state.placedCount,
+    hudText: D.getElementById('taskPhaseHud')?.textContent || '',
+  };
 } catch (err) {
   out.fatalError = `${err.message}\n${err.stack}`;
 }

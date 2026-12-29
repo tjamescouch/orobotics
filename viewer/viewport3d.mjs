@@ -274,7 +274,19 @@ export class RoboticsViewport3D {
       for (const sp of sceneGeom.spheres) {
         const pc = this.project(sp.c, w, h, b);
         if (pc) {
-          items.push({z: pc.z, kind: 'sp', pc, r: sp.r, color: sp.color, linkIdx: sp.linkIdx, isTarget: sp.isTarget});
+          items.push({
+            z: pc.z,
+            kind: 'sp',
+            pc,
+            r: sp.r,
+            color: sp.color,
+            linkIdx: sp.linkIdx,
+            isTarget: sp.isTarget,
+            isGrasped: sp.isGrasped,
+            isGoal: sp.isGoal,
+            goalFlash: sp.goalFlash || 0,
+            worldPos: sp.c,
+          });
           triCount += this.xrLowPolyMode ? 80 : 160;
         }
       }
@@ -305,7 +317,43 @@ export class RoboticsViewport3D {
         ctx.moveTo(it.pa.x, it.pa.y - rw * 0.16);
         ctx.lineTo(it.pb.x, it.pb.y - rw * 0.16);
         ctx.stroke();
+      } else if (it.isGoal) {
+        // Flat glowing goal landing pad disc on arena tabletop
+        const rx = Math.max(8 * dpr, it.r * it.pc.scale * 1.25);
+        const ry = Math.max(5 * dpr, rx * 0.56);
+        const boost = it.goalFlash > 0 ? 0.36 : 0.16;
+        ctx.fillStyle = `rgba(${cr},${cg},${cb},${boost})`;
+        ctx.strokeStyle = it.goalFlash > 0 ? '#a7f3d0' : `rgba(${cr},${cg},${cb},0.92)`;
+        ctx.lineWidth = (it.goalFlash > 0 ? 2.6 : 1.8) * dpr;
+        ctx.beginPath();
+        ctx.ellipse(it.pc.x, it.pc.y, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(it.pc.x, it.pc.y, rx * 0.45, ry * 0.45, 0, 0, Math.PI * 2);
+        ctx.stroke();
       } else {
+        // Ground drop shadow for target ball so vertical lift & carry across the arena is unmistakable
+        if (it.isTarget && it.worldPos) {
+          const ps = this.project([it.worldPos[0], it.worldPos[1], 0.004], w, h, b);
+          if (ps) {
+            const srad = Math.max(4 * dpr, it.r * ps.scale * 0.95);
+            ctx.fillStyle = 'rgba(0,0,0,0.48)';
+            ctx.beginPath();
+            ctx.ellipse(ps.x, ps.y, srad, srad * 0.55, 0, 0, Math.PI * 2);
+            ctx.fill();
+            if (it.worldPos[2] > 0.08) {
+              ctx.strokeStyle = 'rgba(251, 146, 60, 0.35)';
+              ctx.lineWidth = 1.1 * dpr;
+              ctx.setLineDash([3 * dpr, 3 * dpr]);
+              ctx.beginPath();
+              ctx.moveTo(ps.x, ps.y);
+              ctx.lineTo(it.pc.x, it.pc.y);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+        }
         const rad = Math.max(3 * dpr, it.r * it.pc.scale);
         const rg = ctx.createRadialGradient(it.pc.x - rad * 0.32, it.pc.y - rad * 0.32, rad * 0.1, it.pc.x, it.pc.y, rad);
         rg.addColorStop(0, '#ffffff');
@@ -316,8 +364,8 @@ export class RoboticsViewport3D {
         ctx.arc(it.pc.x, it.pc.y, rad, 0, Math.PI * 2);
         ctx.fill();
         if (isHov || it.isTarget) {
-          ctx.strokeStyle = isHov ? '#38bdf8' : 'rgba(255,255,255,0.65)';
-          ctx.lineWidth = 1.6 * dpr;
+          ctx.strokeStyle = isHov ? '#38bdf8' : (it.isGrasped ? '#fde047' : 'rgba(255,255,255,0.72)');
+          ctx.lineWidth = (it.isGrasped ? 2.2 : 1.6) * dpr;
           ctx.stroke();
         }
       }

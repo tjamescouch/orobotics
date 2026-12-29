@@ -169,6 +169,10 @@ def test_headless_chrome_workbench_zero_errors_aria_camera_and_webgpu():
     assert "TUBE-iLQR REFLEX" in ui["badges"]["ilqr"]
     assert "MPPI" in ui["badges"]["mppi"]
 
+    pnp = ui["pickAndPlace"]
+    assert "PINCH GRASP" in pnp["phases"] and "LIFT & CARRY ACROSS WIND/SLIP" in pnp["phases"], pnp
+    assert pnp["maxJawAngle"] > 1.8 and pnp["maxBallZ"] > 0.14 and pnp["placedCount"] >= 1, pnp
+
     gpu = chrome.run("gpu.html")
     if gpu.get("adapter"):
         assert gpu["compiled"] is True
