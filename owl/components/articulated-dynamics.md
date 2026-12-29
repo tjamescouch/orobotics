@@ -1,35 +1,35 @@
 # articulated-dynamics
 
-parses articulated robot descriptions and evaluates exact forward kinematics, rigid-body dynamics, and smoothed frictional contact forces with symbolic `.sel` derivatives.
+articulated robot description loader and rigid-body forward/inverse dynamics solver with differentiable frictional contact and exact symbolic derivatives.
 
 ## state
 
-- kinematic tree: ordered links, inertial tensors (mass, center of mass, symmetric 3x3 inertia), joint axes (`revolute`, `prismatic`, `spherical`, `free`, `fixed`), joint limits, rotor armature inertia, and viscous/coulomb joint damping
-- generalized coordinates: configuration $q \in \mathbb{R}^{n_q}$, generalized velocity $v \in \mathbb{R}^{n_v}$, actuator command $u \in \mathbb{R}^{n_u}$, and active contact manifold pairs
-- collision geometry: link-attached primitives (`sphere`, `capsule`, `box`, `plane`, `heightfield`) and convex hulls for signed-distance queries
+- kinematic tree: ordered links, inertial tensors (mass, center of mass, symmetric `3x3` inertia), joint axes (`revolute`, `prismatic`, `spherical`, `free`, `fixed`), joint limits, rotor armature inertia, and viscous plus Coulomb joint damping
+- generalized coordinates: configuration `q`, generalized velocity `v`, actuator command `u`, and active contact manifold pairs
+- collision geometry: link-attached primitives (`sphere`, `capsule`, `box`, `plane`, `heightfield`) and dynamic rigid payload props for signed-distance contact queries
 
 ## capabilities
 
-- parse standalone `.urdf` and minimal `.mjcf` XML robot definitions into a canonical flat kinematic array without external C++ dependencies
-- evaluate forward kinematics (link SE(3) poses, spatial Jacobians $J(q)$, and end-effector frames) and analytical inverse kinematics via damped Gauss-Newton / Levenberg-Marquardt using `.sel` Jacobians
-- evaluate inverse dynamics $\tau = \text{RNEA}(q, v, \dot{v})$ and forward dynamics $\dot{v} = M(q)^{-1}(\tau - C(q, v) + J_c(q)^\top f_c)$ using symbolic `.sel` spatial algebra lowered through `sel2metal`
-- resolve normal compliance and Hunt-Crossley / regularized Coulomb friction pyramid impulses with exact analytical sensitivities $\partial \dot{v} / \partial q$, $\partial \dot{v} / \partial v$, and $\partial \dot{v} / \partial u$ for gradient-based trajectory optimization
-- step deterministic symplectic Euler and semi-implicit Runge-Kutta integrators across single CPU float64 precision and 4,096-parallel WebGPU float32 worlds
-- ship built-in benchmark embodiments: cart-pole swing-up, 2-link acrobot, 6-DOF desktop manipulator arm with parallel-jaw gripper, 4-rotor SE(3) aerial manipulator, and 12-DOF quadruped
+- parse standalone `.urdf` and `.mjcf` XML robot definitions into a flat kinematic representation without external native dependencies
+- evaluate forward kinematics (link `SE(3)` poses, spatial Jacobians, and end-effector frames) and damped Levenberg-Marquardt inverse kinematics from symbolic Jacobians
+- evaluate recursive Newton-Euler inverse dynamics (`RNEA`), composite-rigid-body mass matrices (`CRBA`), and forward accelerations (`ABA` / `M(q)^-1`) using symbolic `.sel` spatial algebra
+- resolve compliant Hunt-Crossley normal contact and regularized Coulomb friction-pyramid impulses with exact analytical sensitivities with respect to configuration, velocity, and control
+- step symplectic Euler and semi-implicit Runge-Kutta integrators across float64 reference precision and `4,096` parallel WebGPU float32 worlds
+- ship five built-in benchmark embodiments: cart-pole swing-up, 2-link acrobot, 6-DOF desktop manipulator arm with parallel-jaw gripper and cyclic pick-and-place state machine (approach, descend, grasp, lift, transport, place, release, return), 4-rotor `SE(3)` aerial manipulator, and 12-DOF quadruped
+- simulate multi-contact tendon-routed hands and coordinated bimanual manipulation interacting with deformable finite-element / XPBD cloth-and-soft-body objects and multi-joint articulated scene fixtures (drawers, latches, hinged doors) [not-implemented: today's manipulation preset models a single 6-DOF parallel-jaw arm grasping rigid dynamic blocks; tendon routing, coordinated bimanual contact graphs, and deformable or articulated scene objects are not yet built]
 
 ## interfaces
 
 exposes:
-- `sel/dynamics.sel` - single-source spatial kinematics, mass-matrix factorization, and regularized frictional contact kernels
-- `loadRobot(source, format)` - parses URDF or MJCF text into a validated kinematic tree or raises a named `RobotRefusalError`
-- `stepDynamics(model, state, control, dt)` - advances $(q, v)$ and returns contact wrenches, mechanical energy, and optional state-control Jacobians
+- robot loader parsing `.urdf` and `.mjcf` descriptions into validated kinematic trees or raising a named refusal error
+- single-step and batched dynamics stepping returning updated `(q, v)`, contact wrenches, mechanical energy, and optional state-control Jacobians
 
 depends on:
-- `sel2metal` symbolic SSA differentiation for exact $\partial f / \partial q$, $\partial f / \partial v$, and $\partial f / \partial u$ emission into Python, ES modules, and WebGPU WGSL
+- symbolic differentiation of `sel/dynamics.sel` into python, javascript, and webgpu wgsl kernels
 
 ## invariants
 
-- mass matrix $M(q)$ is symmetric positive-definite ($M(q) = M(q)^\top \succ 0$) for every valid configuration $q$
-- analytical Jacobians $\partial \dot{v} / \partial (q, v, u)$ emitted from `sel/dynamics.sel` match central finite differences ($\epsilon = 10^{-6}$) to within `1e-7` in float64 across all contact and free-flight regimes
-- passive frictionless closed-energy rollouts (`u = 0`, zero damping, elastic or contact-free) conserve total mechanical energy $H(q, v) = \frac{1}{2} v^\top M(q) v + V_{\text{grav}}(q)$ to within `1e-4` relative drift over `10,000` symplectic steps
-- unsupported joint types, non-positive link masses, or non-physical inertia tensors violating triangle inequalities raise `RobotRefusalError` naming the offending link or joint
+- joint-space mass matrix `M(q)` is symmetric positive-definite (`M(q) = M(q)^T > 0`) for every valid configuration `q`
+- symbolic Jacobians of forward acceleration with respect to `(q, v, u)` match central finite differences (`eps = 1e-6`) within `1e-7` in float64 across both free-flight and active-contact regimes
+- passive frictionless closed-energy rollouts (`u = 0`, zero damping) conserve total mechanical energy within `1e-4` relative drift over `10,000` symplectic steps
+- unsupported joint types, non-positive link masses, or inertia tensors violating triangle inequalities raise a named refusal error identifying the offending link or joint

@@ -1,16 +1,16 @@
 # differential-verification
 
-every `.sel` kinematic transform, dynamics solver, analytical Jacobian, itô stochastic integrator, and verilog reflex module is verified differentially against established robotics and stochastic-calculus ground truths in CI.
+continuous oracle verification holding `.sel` kinematics, articulated dynamics, symbolic Jacobians, Itô stochastic integrators, and synthesized Verilog motor reflexes against analytical physics, `MuJoCo` / `Pinocchio`, and `iverilog`.
 
 ## flow
 
-1. `src/live.py` lowers `sel/dynamics.sel`, `sel/stochastic.sel`, and `sel/reflex_rtl.sel` through `sel2metal` and `sel2rtl` into Python, ES modules, WebGPU WGSL, and Verilog-2005, failing CI if checked-in generated kernels drift from `.sel` sources.
-2. symbolic derivative tests check every `.sel`-emitted Jacobian and Itô generator Hessian trace ($\partial f / \partial q$, $\partial f / \partial v$, $\partial f / \partial u$, $\partial G / \partial x$, $\operatorname{Tr}(G^\top V_{xx} G)$) against float64 central finite differences across random configurations and active contact manifolds (`max error < 1e-7`).
-3. multi-body oracle tests compare forward kinematics, inverse dynamics (`RNEA`), mass-matrix (`CRBA`), forward accelerations (`ABA`), and free-fall / contact trajectories across a corpus of standard URDF/MJCF robots (pendulum, acrobot, cart-pole, 6-DOF arm, quadruped) against `MuJoCo` (`mujoco` Python bindings) and/or `Pinocchio` (`< 1e-8` float64 single-step kinematics/RNEA/ABA parity; `< 1e-4` energy conservation over `10,000` frictionless steps).
-4. stochastic calculus verification compares 16,384-path Milstein Monte Carlo ensembles against analytical Fokker–Planck / Lyapunov covariance ODEs on linear and multiplicative-noise mechanical oscillators (`mean/cov error < 2e-2`), and verifies that risk-sensitive Itô control beats deterministic certainty-equivalent MPC on seeded high-slip benchmarks.
-5. hardware RTL verification compiles emitted Verilog from `sel/reflex_rtl.sel` under `iverilog` (Icarus Verilog) and asserts bit-exact cycle-by-cycle equality against the `.sel` fixed-point reference simulator.
+1. code-generation parity checks lower `sel/dynamics.sel`, `sel/stochastic.sel`, and `sel/reflex_rtl.sel` through `sel2metal` and `sel2rtl`, failing if committed Python, ES-module, WebGPU WGSL, or Verilog-2005 kernels drift from `.sel` sources or contain hand-coded partial derivatives.
+2. symbolic derivative checks compare every `.sel`-emitted dynamics Jacobian, Milstein diffusion derivative, and second-order Itô generator Hessian trace against float64 central finite differences across free-flight and active frictional-contact configurations (`max error < 1e-7`).
+3. multi-body physics checks verify symmetric positive-definite mass matrices, `RNEA` / `CRBA` / `ABA` consistency, single-step kinematic and dynamic parity (`< 1e-8` float64) against independent Lagrangian/spatial reference equations and `MuJoCo` / `Pinocchio` across all five embodiments, and `10,000`-step frictionless symplectic energy conservation (`< 1e-4` relative drift).
+4. stochastic calculus checks compare `16,384`-path Milstein Monte Carlo ensembles against analytical Fokker–Planck / Lyapunov covariance ODEs on additive- and multiplicative-noise mechanical oscillators (`mean/covariance error < 2e-2`), and confirm risk-sensitive Itô control outperforms deterministic MPC under multiplicative slip noise.
+5. hardware RTL and headless browser checks simulate `examples/reflex_rtl.v` in Icarus Verilog (`iverilog`) for bit-exact cycle-by-cycle equality with the `.sel` fixed-point specification, verify pure-pixel observation honesty and wall-clock latency coupling, and assert zero console/WebGPU errors, synchronous terrain camera clamping, and cyclic 6-DOF pick-and-place progression in headless Chrome.
 
 ## failure modes
 
-- **hand-coded derivative detected**: CI audit fails if Python, JS, or WGSL files implement manual partial derivatives of dynamics, contact potentials, or Itô drift/diffusion outside `.sel` lowering.
-- **oracle mismatch or privileged-state leak**: CI fails if `MuJoCo` kinematic/dynamic parity exceeds tolerance or if the pure-pixel Gym observation dictionary exposes any ground-truth target coordinate key.
+- hand-coded derivative detected: audit fails if Python, JavaScript, or WGSL modules implement manual partial derivatives outside `.sel` code generation.
+- oracle divergence or privileged-state leak: test suite fails immediately if kinematic/dynamic drift exceeds tolerance or if any pure-pixel observation dictionary exposes ground-truth target coordinates.

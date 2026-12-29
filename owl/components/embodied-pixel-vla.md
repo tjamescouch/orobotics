@@ -1,35 +1,33 @@
 # embodied-pixel-vla
 
-couples pure-pixel robot-mounted RGB cameras and in-browser WebGPU vision-language-action (VLA) models directly to a live wall-clock physics clock so inference latency has real physical cost.
+pure-pixel robot-mounted RGB camera pipeline and in-browser WebGPU vision-language-action (`VLA`) execution engine coupled directly to wall-clock physical time.
 
 ## state
 
-- mounted sensor rigs: first-person wrist camera, stereo head/mast RGB cameras, and optional depth/proprioception vector (joint encoders $q_{\text{meas}}, v_{\text{meas}}$ with configurable Itô sensor noise), rendered strictly offscreen at `96x96` or `128x128` RGB (`32x32` up to `512x512` configurable in Gym mode)
-- inference-cost clock: continuous physics accumulator advancing $(q_t, v_t)$ while a VLA or VLM Web Worker thinks; actions arrive only after actual wall-clock compute duration $\Delta t_{\text{infer}}$ (or simulated deterministic compute budget in headless benchmarks)
-- dual-policy arena: concurrent slots (`Policy A` vs `Policy B`, e.g., WebGPU `SmolVLM` via `hf2sel`, compact `.sel` visuomotor policy, or stochastic MPPI Reflex baseline) evaluated head-to-head on identical seeded tasks or competitive manipulation/locomotion arenas
+- mounted camera rigs: first-person wrist RGB camera, stereo head/mast RGB cameras, and noisy proprioceptive joint encoders rendered strictly offscreen at `96x96` or `128x128` RGB (`32x32` up to `512x512` configurable in headless benchmark mode)
+- wall-clock inference accumulator: continuous physics clock advancing robot state while a policy worker computes its forward pass over real wall-clock latency
+- dual-policy arena slots comparing WebGPU visuomotor policies head-to-head against stochastic MPPI reflex baselines on identically seeded tasks
 
 ## capabilities
 
-- stream raw WebGL2/WebGPU offscreen camera pixels into the policy worker and Python Gymnasium bridge with zero DOM HUD text, zero ground-truth object coordinate leaks, and zero privileged scene-graph state
-- load Hugging Face `safetensors` vision-language models (such as `SmolVLM-256M` or custom visuomotor policies) lowered AST-to-AST via `hf2sel` into WebGPU shaders inside a dedicated Web Worker, streaming chunked weights without blocking the 60 FPS physics/render thread
-- bridge the speed gap between ~20–80 ms VLA visual reasoning ticks and 1,000 Hz physical stability by having the VLA emit target SE(3) waypoints, impedance stiffnesses, or cost weights into the local [ito-stochastic-control](ito-stochastic-control.md) tube controller (or raw torques when testing end-to-end visuomotor reflex policies)
-- display unmistakable HUD attribution badges distinguishing active `VLA PIXEL POLICY` control from `STOCHASTIC MPPI REFLEX` fallback or `HUMAN TELEOP`, mirroring Hair Trigger's honest solver attribution
-- expose a zero-dependency Python `Gymnasium`-compatible pure-pixel environment (`observations = {"wrist_rgb": uint8[H,W,3], "head_rgb": uint8[H,W,3], "proprio": float32[d]}`) for external RL and fine-tuning
+- stream pure offscreen robot-camera RGB frames and noisy joint encoder vectors into the browser policy worker and Python Gymnasium environment with zero HUD text, zero target-object coordinate leaks, and zero privileged scene-graph state
+- load `safetensors` vision-language-action models lowered via `hf2sel` into WebGPU compute shaders inside a background web worker, streaming chunked weights without blocking `60 FPS` rendering or physics
+- bridge `20–80 ms` visual reasoning ticks and `1 kHz` physical stability by emitting target `SE(3)` waypoints, gripper commands, or impedance targets into [ito-stochastic-control](ito-stochastic-control.md)
+- distill `4,096`-path WebGPU Itô MPPI expert trajectories and recorded pure-pixel wrist/head camera demonstrations directly in the browser via `.sel` reverse-mode gradients into a downloadable Pure-Pixel VLA `.safetensors` weight checkpoint [not-implemented: inference-time WebGPU policy execution and demonstration recording are implemented; in-browser `.sel` behavior-cloning / DAGGER policy distillation from MPPI rollouts into saved VLA weights is not yet built]
+- expose a zero-privileged-state Python `Gymnasium`-compatible pure-pixel environment (`wrist_rgb`, `head_rgb`, `proprio`) for external reinforcement learning and evaluation
 
 ## interfaces
 
 exposes:
-- `captureEmbodiedObservation(world, robotId)` - renders offscreen robot camera frames and noisy proprioception only
-- `PolicyWorkerBridge` - asynchronous Web Worker protocol (`OBSERVE` -> WebGPU forward/VJP step -> `ACTION_CHUNK` stamped with wall-clock `latencyMs`)
-- `src/gym_env.py` - Python pure-pixel embodied RL & VLA benchmark interface
+- offscreen pure-pixel camera and noisy proprioception observer
+- asynchronous policy worker protocol stamping every returned action chunk with its measured wall-clock inference latency
+- Python pure-pixel embodied benchmark environment
 
 depends on:
-- [articulated-dynamics](articulated-dynamics.md) for physical stepping during inference windows
-- [ito-stochastic-control](ito-stochastic-control.md) for stabilizing action chunks between visual inference ticks
-- `hf2sel` / `sel2metal` for zero-PyTorch WebGPU transformer and conv/SigLIP execution
+- [articulated-dynamics](articulated-dynamics.md) for continuous physical stepping during inference windows
+- [ito-stochastic-control](ito-stochastic-control.md) for stabilizing action chunks between visual ticks
 
 ## invariants
 
-- in pure-pixel mode (`honestPixels = true`, the default), the observation buffer passed to any VLA/RL policy contains only rendered RGB camera bytes and noisy joint encoder readings—never target 3D coordinates, signed distances, or contact normals
-- in real-time embodied mode (`goHam = true`, the default), physics never pauses to wait for model inference: a slow CPU policy experiences its full 30-second physical lag and drops/misses dynamic targets, whereas a fast WebGPU policy reacts within tens of milliseconds
-- compute backend defaults to `WebGPU` when available, with an explicit Settings override to force `CPU` execution for side-by-side latency-cost demonstrations
+- in pure-pixel mode (enabled by default), the observation dictionary passed to any visual or RL policy contains only rendered RGB camera bytes and noisy joint encoder readings—never ground-truth target 3d coordinates, signed distances, or contact normals
+- in real-time embodied mode (enabled by default), physics never pauses to wait for policy inference: slow CPU inference incurs its full wall-clock physical delay while WebGPU inference acts as soon as its forward pass completes

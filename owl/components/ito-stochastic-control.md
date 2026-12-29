@@ -1,37 +1,34 @@
 # ito-stochastic-control
 
-models real-world actuator jitter, slip friction, wind gusts, and sensor noise as continuous-time itô stochastic differential equations in `.sel`, deriving risk-sensitive optimal control laws, belief-tube covariances, and parallel path-integral policies.
+continuous-time itô stochastic differential equation disturbance engine deriving risk-sensitive optimal control laws, Fokker–Planck `2σ` belief-tube covariances, and `4,096`-path WebGPU path-integral policies.
 
 ## state
 
-- controlled itô sde on state $x = (q, v) \in \mathbb{R}^n$:
-  $$dx_t = f(x_t, u_t)\,dt + G(x_t, u_t)\,dW_t$$
-  where $f(x, u)$ is deterministic rigid-body + contact drift, $G(x, u) \in \mathbb{R}^{n \times m}$ couples state- and control-dependent noise (signal-dependent motor torque noise, stochastic Coulomb friction coefficient $\mu_t$, aerodynamic gust tensor, and payloads), and $W_t$ is an $m$-dimensional Wiener process
-- observation sde / filtering belief: mean state $\hat{x}_t$ and symmetric positive-semidefinite covariance $\Sigma_t \in \mathbb{R}^{n \times n}$ updated from noisy proprioception and visual keypoints
-- stochastic optimal control horizon: horizon steps $H$, temperature / risk-sensitivity parameter $\lambda > 0$, running cost $\ell(x, u)$, terminal cost $\Phi(x_H)$, and 4,096 parallel WebGPU rollout trajectories
+- controlled Itô SDE `dx_t = f(x_t, u_t) dt + G(x_t, u_t) dW_t` over state `x = (q, v)`, coupling deterministic rigid-body and contact drift `f(x, u)` with state- and control-dependent noise `G(x, u)` (signal-dependent motor torque jitter, stochastic friction coefficient volatility, aerodynamic wind gusts, and payload uncertainty)
+- filtering belief state: nominal mean `x_hat` and symmetric positive-semidefinite covariance `Sigma` updated from noisy proprioception and visual observations
+- stochastic planning horizon: rollout horizon `H`, temperature / risk-sensitivity `lambda > 0`, running and terminal task costs, and `4,096` parallel WebGPU trajectory rollouts
 
 ## capabilities
 
-- evaluate the exact itô infinitesimal generator $\mathcal{L}^u V(x) = \nabla_x V^\top f(x, u) + \frac{1}{2}\operatorname{Tr}\!\big(G(x, u)^\top \nabla_x^2 V(x)\, G(x, u)\big)$ using nested second-order `.sel` symbolic differentiation without hand-coded Hessians
-- integrate stochastic trajectories with both Euler–Maruyama and derivative-exact Milstein schemes (using symbolic $\partial G / \partial x$ from `.sel` for multiplicative signal-dependent actuator and contact-slip noise)
-- propagate continuous-discrete Extended / Unscented Fokker–Planck moment tubes ($\dot{\Sigma} = A\Sigma + \Sigma A^\top + G G^\top$, where $A = \partial f / \partial x$ comes directly from `sel2metal`) so the controller anticipates and avoids high-variance slip or collision zones
-- solve nonlinear stochastic Hamilton–Jacobi–Bellman (HJB) control in real time via path-integral Model Predictive Path Integral (MPPI) / Feynman–Kac importance sampling across 4,096 parallel WebGPU rollouts, weighting trajectories by $\exp(-S(\tau)/\lambda)$
-- compute risk-sensitive Linear-Exponential-Quadratic-Gaussian (LEQG) / tube-iLQR feedback gains $u_t = \bar{u}_t + K_t(\hat{x}_t - \bar{x}_t)$ around the nominal trajectory so fast 1 kHz local feedback rejects disturbances between slower visual planning ticks
-- differentiate expected stochastic rollout cost $\mathbb{E}[J_\theta]$ end-to-end with respect to policy or morphology parameters $\theta$ via pathwise reparameterization (wise-smooth contact) and Malliavin / score-function likelihood ratios across contact discontinuities
+- evaluate the exact Itô infinitesimal generator including its second-order Hessian diffusion trace (`0.5 * Tr(G^T * V_xx * G)`) via nested symbolic differentiation without hand-coded Hessians
+- integrate stochastic trajectories with both Euler–Maruyama and derivative-exact Milstein stepping using symbolic spatial diffusion derivatives from `.sel`
+- propagate continuous-discrete Fokker–Planck covariance tubes (`dSigma/dt = A * Sigma + Sigma * A^T + G * G^T`) so the planner anticipates and avoids high-variance slip or collision zones
+- solve nonlinear stochastic Hamilton–Jacobi–Bellman control in real time via Model Predictive Path Integral (`MPPI`) Feynman–Kac importance sampling across `4,096` parallel WebGPU rollouts weighted by `exp(-S(tau) / lambda)`
+- compute risk-sensitive `LEQG` / tube-`iLQR` local feedback gains `u_t = u_bar_t + K_t * (x_hat_t - x_bar_t)` around the nominal trajectory so `1 kHz` local feedback rejects disturbances between slower visual planning ticks
+- differentiate expected stochastic rollout cost with respect to policy or morphology parameters via pathwise reparameterization on smoothed contact and likelihood-ratio score weights across contact transitions
 
 ## interfaces
 
 exposes:
-- `sel/stochastic.sel` - itô drift-diffusion wrappers, Milstein diffusion-derivative terms, Fokker–Planck covariance RHS, and HJB running/terminal cost functionals
-- `propagateBeliefTube(model, x0, Sigma0, controls, dt)` - returns nominal trajectory $(\bar{x}_{0:H}, \Sigma_{0:H})$ and collision-probability bounds
-- `solveStochasticMPC(model, belief, target, options)` - dispatches 4,096 WebGPU Itô rollouts and returns optimal open-loop control sequence $\bar{u}_{0:H}$ plus local feedback gains $K_{0:H}$
+- Fokker–Planck belief-tube propagator returning nominal mean trajectory, `2σ` covariance ellipsoids, and collision-risk estimates
+- `4,096`-path WebGPU stochastic MPPI and tube-`iLQR` solver returning optimal open-loop controls and local feedback gain matrices
 
 depends on:
-- [articulated-dynamics](articulated-dynamics.md) for deterministic drift $f(x, u)$ and symbolic state-control Jacobians
+- [articulated-dynamics](articulated-dynamics.md) for deterministic drift `f(x, u)` and symbolic state-control Jacobians
 
 ## invariants
 
-- when diffusion $G(x, u) \equiv 0$, Milstein rollouts, Fokker–Planck mean propagation, and stochastic HJB/iLQR reduce identically (within `1e-11` float64) to deterministic dynamics and deterministic iLQR
-- covariance $\Sigma_t$ remains symmetric and positive-semidefinite ($\lambda_{\min}(\Sigma_t) \ge -10^{-12}$) across all integration steps via square-root / Joseph-form updates
-- on linear-quadratic stochastic benchmarks (ornstein-uhlenbeck damped pendulum with additive and multiplicative noise), the 4,096-path WebGPU Monte Carlo distribution mean and covariance match the analytical Fokker–Planck / Lyapunov ODE solution to within `2e-2` relative error
-- under multiplicative actuator noise ($G(x, u) \propto \|u\|$), risk-averse control explicitly trades off aggressive torque commands against Itô Hessian variance blowup ($\frac{1}{2}\operatorname{Tr}(G^\top V_{xx} G)$), achieving strictly lower collision/fall failure rates on icy/noisy terrain than certainty-equivalent deterministic MPC
+- when diffusion `G(x, u) == 0`, Milstein rollouts, Fokker–Planck mean propagation, and stochastic `iLQR` reduce within `1e-11` in float64 to deterministic dynamics and deterministic `iLQR`
+- belief covariance `Sigma_t` remains symmetric and positive-semidefinite (`lambda_min >= -1e-12`) across all steps via Joseph-form updates
+- on linear-quadratic stochastic oscillator benchmarks with additive and multiplicative noise, the Monte Carlo ensemble mean and covariance match the analytical Fokker–Planck / Lyapunov ODE solution within `2e-2` relative error
+- under multiplicative actuator and slip noise, risk-sensitive Itô control achieves strictly lower fall and slip failure rates than certainty-equivalent deterministic MPC on seeded benchmarks

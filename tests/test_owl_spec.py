@@ -20,7 +20,8 @@ def test_owl_specification_zero_broken_links_zero_orphans_and_honest_tags():
     while queue:
         curr = queue.pop(0)
         txt = curr.read_text()
-        assert "[not-implemented" not in txt, f"Stale [not-implemented] tag left in {curr.relative_to(ROOT)}"
+        for tag in re.findall(r"\[(?:not-implemented|partial|unclear|deprecated)[^\]]*\]", txt):
+            assert re.fullmatch(r"\[(?:not-implemented|partial|unclear|deprecated):\s*\S[^\]]*\]", tag), f"Malformed OWL tag {tag!r} in {curr.relative_to(ROOT)}"
         for m in link_re.finditer(txt):
             href = m.group(1).strip()
             if href.startswith(("http://", "https://", "mailto:")):
