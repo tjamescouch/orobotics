@@ -55,13 +55,13 @@ export const PRESET_SPECS = {
     exploreStd: 4.5,
     qInit: [-0.25, 2.75],
     qDes: [0.0, 0.0],
-    params: {mc: 1.2, mp: 0.35, lp: 0.55, Ip: 0.032, g: 9.81, bc: 0.08, bp: 0.015},
+    params: {mc: 1.2, mp: 0.35, lp: 0.5, Ip: 0.032, g: 9.81, bc: 0.08, bp: 0.015},
     urdf: `<robot name="cartpole">
   <link name="rail"/>
-  <link name="cart"><inertial><mass value="1.2"/><inertia ixx="0.05" ixy="0" ixz="0" iyy="0.05" iyz="0" izz="0.05"/></inertial></link>
-  <link name="pole"><inertial><mass value="0.35"/><inertia ixx="0.032" ixy="0" ixz="0" iyy="0.032" iyz="0" izz="0.002"/></inertial></link>
-  <joint name="slider" type="prismatic"><parent link="rail"/><child link="cart"/><axis xyz="1 0 0"/><limit lower="-3.5" upper="3.5" effort="30"/></joint>
-  <joint name="hinge" type="revolute"><parent link="cart"/><child link="pole"/><axis xyz="0 1 0"/><limit lower="-31.4" upper="31.4" effort="0"/></joint>
+  <link name="cart"><inertial><mass value="1.2"/><origin xyz="0 0 0"/><inertia ixx="0.05" ixy="0" ixz="0" iyy="0.05" iyz="0" izz="0.05"/></inertial></link>
+  <link name="pole"><inertial><mass value="0.35"/><origin xyz="0 0 0.5"/><inertia ixx="0.032" ixy="0" ixz="0" iyy="0.032" iyz="0" izz="0.002"/></inertial></link>
+  <joint name="slider" type="prismatic"><parent link="rail"/><child link="cart"/><axis xyz="1 0 0"/><limit lower="-3.5" upper="3.5" effort="30"/><dynamics damping="0.08"/></joint>
+  <joint name="hinge" type="revolute"><parent link="cart"/><child link="pole"/><axis xyz="0 1 0"/><limit lower="-31.4" upper="31.4" effort="0"/><dynamics damping="0.015"/></joint>
 </robot>`,
   },
   acrobot: {
@@ -76,13 +76,13 @@ export const PRESET_SPECS = {
     exploreStd: 4.2,
     qInit: [2.65, 0.25],
     qDes: [Math.PI, 0.0],
-    params: {m1: 1.0, m2: 1.0, l1: 0.55, lc1: 0.275, lc2: 0.275, I1: 0.03, I2: 0.03, g: 9.81, b1: 0.03, b2: 0.03},
+    params: {m1: 1.0, m2: 1.0, l1: 1.0, lc1: 0.5, lc2: 0.5, I1: 0.083, I2: 0.083, g: 9.81, b1: 0.02, b2: 0.02},
     urdf: `<robot name="acrobot">
   <link name="mount"/>
-  <link name="upper_link"><inertial><mass value="1.0"/><inertia ixx="0.03" ixy="0" ixz="0" iyy="0.03" iyz="0" izz="0.005"/></inertial></link>
-  <link name="lower_link"><inertial><mass value="1.0"/><inertia ixx="0.03" ixy="0" ixz="0" iyy="0.03" iyz="0" izz="0.005"/></inertial></link>
-  <joint name="shoulder" type="revolute"><parent link="mount"/><child link="upper_link"/><axis xyz="0 1 0"/><limit lower="-31.4" upper="31.4" effort="0"/></joint>
-  <joint name="elbow" type="revolute"><parent link="upper_link"/><child link="lower_link"/><origin xyz="0 0 -0.55"/><axis xyz="0 1 0"/><limit lower="-31.4" upper="31.4" effort="22"/></joint>
+  <link name="upper_link"><inertial><mass value="1.0"/><origin xyz="0 0 -0.5"/><inertia ixx="0.083" ixy="0" ixz="0" iyy="0.083" iyz="0" izz="0.005"/></inertial></link>
+  <link name="lower_link"><inertial><mass value="1.0"/><origin xyz="0 0 -0.5"/><inertia ixx="0.083" ixy="0" ixz="0" iyy="0.083" iyz="0" izz="0.005"/></inertial></link>
+  <joint name="shoulder" type="revolute"><parent link="mount"/><child link="upper_link"/><axis xyz="0 -1 0"/><limit lower="-31.4" upper="31.4" effort="0"/><dynamics damping="0.02"/></joint>
+  <joint name="elbow" type="revolute"><parent link="upper_link"/><child link="lower_link"/><origin xyz="0 0 -1.0"/><axis xyz="0 -1 0"/><limit lower="-31.4" upper="31.4" effort="25"/><dynamics damping="0.02"/></joint>
 </robot>`,
   },
   quadrotor: {
@@ -468,7 +468,7 @@ export function evaluateSceneGeometry(spec, q, v, worldExtra = {}) {
       ['fl', 0.20, 0.11, 0.06, q[6], q[7]],
       ['fr', 0.20, -0.11, -0.06, q[8], q[9]],
       ['rl', -0.20, 0.11, 0.06, q[10], q[11]],
-      ['rr', -0.20, -0.11, -0.06, q[6], q[7]],
+      ['rr', -0.20, -0.11, -0.06, q[10], q[11]],
     ];
     linkWorldCenters.push([0, 0, 0], torso);
     legCfg.forEach(([, hx, hy, lhip, qHip, qKnee], li) => {
@@ -559,7 +559,8 @@ export function stepRobotSDE(spec, q, v, u, dt, noiseCfg, rng, extImpulse = null
   if (spec.modeId === 0) {
     const p = spec.params;
     const u0 = Math.max(-spec.uMax, Math.min(spec.uMax, u[0] || 0));
-    const dyn = K.cartpole_dyn(q[0], q[1], v[0], v[1], u0, p.mc, p.mp, p.lp, p.Ip, p.g, p.bc, p.bp, sig_wind * zw2);
+    const windForce = sig_wind * zw2 / Math.sqrt(Math.max(dt, 1e-12));
+    const dyn = K.cartpole_dyn(q[0], q[1], v[0], v[1], u0, p.mc, p.mp, p.lp, p.Ip, p.g, p.bc, p.bp, windForce);
     vNext[0] = K.milstein_v_step(q[0], v[0], u0, dyn[0], sig_u0, sig_um, sig_slip, 0, dt, zw0)[0];
     vNext[1] = K.milstein_v_step(q[1], v[1], u0, dyn[6], 0.5 * sig_u0, 0.5 * sig_um, sig_slip, sig_wind, dt, zw1)[0];
     if (extImpulse) { vNext[0] += extImpulse[0] || 0; vNext[1] += extImpulse[1] || 0; }
@@ -602,7 +603,9 @@ export function stepRobotSDE(spec, q, v, u, dt, noiseCfg, rng, extImpulse = null
     const dyn = K.quadrotor_dyn(
       q[3], q[4], q[5], v[0], v[1], v[2], v[3], v[4], v[5],
       uThrust, ux, uy, uz, p.mass, p.g, p.Ixx, p.Iyy, p.Izz, p.cd_lin, p.b_rot,
-      sig_wind * zw0, sig_wind * zw1, 0.5 * sig_wind * zw2,
+      sig_wind * zw0 / Math.sqrt(Math.max(dt, 1e-12)),
+      sig_wind * zw1 / Math.sqrt(Math.max(dt, 1e-12)),
+      0.5 * sig_wind * zw2 / Math.sqrt(Math.max(dt, 1e-12)),
     );
     vNext[0] = K.milstein_v_step(q[0], v[0], u[0] || 0, dyn[0], sig_u0, sig_um, 0, sig_wind, dt, zw0)[0];
     vNext[1] = K.milstein_v_step(q[1], v[1], u[0] || 0, dyn[6], sig_u0, sig_um, 0, sig_wind, dt, zw1)[0];
@@ -628,8 +631,9 @@ export function stepRobotSDE(spec, q, v, u, dt, noiseCfg, rng, extImpulse = null
     const fx = Math.max(-fLatLim, Math.min(fLatLim, u[0] || 0));
     const fy = Math.max(-fLatLim, Math.min(fLatLim, u[1] || 0));
     const fz = Math.max(0.2 * p.mass * p.g, Math.min(2.4 * p.mass * p.g, p.mass * p.g + (u[2] || 0)));
-    const ax = (fx + sig_wind * zw1) / p.mass - 0.85 * v[0];
-    const ay = (fy + sig_wind * zw2) / p.mass - 0.85 * v[1];
+    const windScale = 1.0 / Math.sqrt(Math.max(dt, 1e-12));
+    const ax = (fx + sig_wind * zw1 * windScale) / p.mass - 0.85 * v[0];
+    const ay = (fy + sig_wind * zw2 * windScale) / p.mass - 0.85 * v[1];
     const az = fz / p.mass - p.g - 3.2 * v[2] - 24.0 * (q[2] - hDes);
     vNext[0] = K.milstein_v_step(q[0], v[0], u[0] || 0, ax, sig_u0, sig_um, sig_slip, sig_wind, dt, zw0)[0];
     vNext[1] = K.milstein_v_step(q[1], v[1], u[1] || 0, ay, sig_u0, sig_um, sig_slip, sig_wind, dt, zw1)[0];

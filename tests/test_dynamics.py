@@ -276,3 +276,110 @@ def test_10000_step_passive_frictionless_symplectic_energy_conservation():
 
     assert max_rel_drift < 1e-4, f"Acrobot energy drift {max_rel_drift}"
     assert max_symp_drift < 1e-4, f"Symplectic 10,000-step Cart-Pole energy drift {max_symp_drift}"
+
+
+def test_free_joint_configuration_rate_maps_body_velocity_to_world_pose():
+    """Free-joint v is body spatial velocity; integrating q += dt*v would write wz into z."""
+    urdf = """
+    <robot name="freebody">
+      <link name="world"/>
+      <link name="body">
+        <inertial><mass value="1.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+      </link>
+      <joint name="f" type="floating"><parent link="world"/><child link="body"/></joint>
+    </robot>
+    """
+    model = R.loadRobot(urdf)
+    q = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    v = np.array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0], dtype=np.float64)  # wz=1, vx_body=1
+    qdot = R.configuration_rate(model, q, v)
+    assert np.allclose(qdot[:3], [1.0, 0.0, 0.0])
+    assert np.allclose(qdot[3:], [0.0, 0.0, 1.0])
+    st = R.stepDynamics(model, (q, v), np.zeros(0), 0.1, integrator="symplectic")
+    assert abs(st["q"][0] - 0.1) < 1e-9
+    assert abs(st["q"][2] - 1.0) > 1e-3  # gravity changes z; wz must not
+    assert abs(st["q"][5] - 0.1) < 2e-3
+
+
+def test_velocity_verlet_is_second_order_on_undamped_acrobot():
+    """Velocity Verlet must recover order-2 convergence on the Coriolis-coupled acrobot."""
+    from scipy.integrate import solve_ivp
+
+    ac = R.makeBenchmarkRobot("acrobot")
+    ac.params["b1"] = 0.0
+    ac.params["b2"] = 0.0
+    for joint in ac.joints:
+        joint.damping = 0.0
+        joint.coulomb_friction = 0.0
+    q0 = np.array([1.0, 0.4], dtype=np.float64)
+    v0 = np.array([0.2, -0.3], dtype=np.float64)
+    u = np.zeros(1, dtype=np.float64)
+    horizon = 2.0
+
+    def rhs(_t, y):
+        acc = R.evalAccelerationsAndJacobians(ac, y[:2], y[2:], u)["vdot"]
+        return np.concatenate([y[2:], acc])
+
+    y_ref = solve_ivp(rhs, (0.0, horizon), np.concatenate([q0, v0]), rtol=1e-11, atol=1e-13).y[:, -1]
+    errors = []
+    for n_steps in (80, 160):
+        dt = horizon / n_steps
+        q, v = q0.copy(), v0.copy()
+        for _ in range(n_steps):
+            st = R.stepDynamics(ac, (q, v), u, dt, integrator="verlet")
+            q, v = st["q"], st["v"]
+        errors.append(float(np.linalg.norm(np.concatenate([q, v]) - y_ref)))
+    order = math.log(errors[0] / errors[1]) / math.log(2.0)
+    assert order > 1.7, f"Verlet observed order {order:.3f} with errors {errors}"
+
+
+def test_cartpole_contact_wrench_changes_acceleration():
+    cp = R.makeBenchmarkRobot("cartpole")
+    q = np.array([0.0, 2.8], dtype=np.float64)
+    v = np.zeros(2, dtype=np.float64)
+    u = np.zeros(1, dtype=np.float64)
+    free = R.evalAccelerationsAndJacobians(cp, q, v, u)["vdot"]
+    contacted = R.evalAccelerationsAndJacobians(cp, q, v, u, contact_plane_z=0.0)
+    assert contacted["wrenches"], "tip below the plane must report a contact wrench"
+    assert not np.allclose(free, contacted["vdot"])
+
+
+def test_sphere_contact_uses_contact_point_velocity():
+    arm = R.makeBenchmarkRobot("arm6")
+    q = np.array([0.0, 1.4, 1.3, 0.0, 0.8, 0.0], dtype=np.float64)
+    v = np.zeros(6, dtype=np.float64)
+    v[5] = 4.0
+    ev = R.evalAccelerationsAndJacobians(arm, q, v, np.zeros(6), contact_plane_z=0.0)
+    assert ev["wrenches"]
+    wrench = ev["wrenches"][0]
+    assert wrench["point"][2] < 0.0
+    # Tool spin produces tangential contact velocity, so Coulomb friction must appear.
+    assert abs(wrench["force"][1]) > 1.0
+
+
+def test_quadrotor_milstein_matches_deterministic_attitude_update():
+    qr = R.makeBenchmarkRobot("quadrotor")
+    q = np.array([0.0, 0.0, 0.8, 0.3, 0.2, 0.1], dtype=np.float64)
+    v = np.array([0.0, 0.0, 0.0, 0.5, 0.4, 0.3], dtype=np.float64)
+    u = np.array([qr.params["mass"] * qr.params["g"], 0.0, 0.0, 0.0], dtype=np.float64)
+    q_m, v_m = R.stepStochasticMilstein(qr, q, v, u, 0.05, np.zeros(6), {})
+    st = R.stepDynamics(qr, (q, v), u, 0.05, integrator="symplectic")
+    assert np.max(np.abs(q_m - st["q"])) < 1e-12
+    assert np.max(np.abs(v_m - st["v"])) < 1e-12
+
+
+def test_quadrotor_discrete_jacobian_matches_finite_differences():
+    qr = R.makeBenchmarkRobot("quadrotor")
+    q = np.array([0.0, 0.0, 0.8, 0.2, 0.1, 0.0], dtype=np.float64)
+    v = np.array([0.1, 0.0, 0.0, 0.3, 0.2, 0.1], dtype=np.float64)
+    u = np.array([14.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    dt = 0.01
+    st = R.stepDynamics(qr, (q, v), u, dt, compute_jacobians=True)
+    x = np.concatenate([q, v])
+
+    def step_x(xx: np.ndarray) -> np.ndarray:
+        out = R.stepDynamics(qr, (xx[:6], xx[6:]), u, dt)
+        return np.concatenate([out["q"], out["v"]])
+
+    a_fd = _central_diff(step_x, x)
+    assert np.max(np.abs(st["A"] - a_fd)) < 1e-6

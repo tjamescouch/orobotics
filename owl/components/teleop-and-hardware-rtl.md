@@ -13,7 +13,7 @@ human demonstration capture via desktop controls or bilateral WebXR hand-plane t
 - drive robot end-effectors and aerial/quadruped body planes in WebXR using two-hand palm orientation and inter-hand vectors while thumb-index pinch controls parallel-jaw grasp force
 - enforce a `<= 60,000`-triangle scene geometry ceiling in WebXR mode so standalone headsets sustain `72/90 Hz` stereo rendering alongside live physics
 - record, replay, and export human teleoperation demonstration episodes in the browser
-- lower the inner `.sel` motor-reflex loop through `sel2rtl` into standalone synthesizable Verilog-2005 (`examples/reflex_rtl.v`) and self-checking testbench (`examples/reflex_rtl_tb.v`) operating at `10 kHz – 100 kHz` hardware loop rates
+- lower the inner `.sel` motor-reflex loop through `sel2rtl` into standalone synthesizable Verilog-2005 (`examples/reflex_rtl.v`) and self-checking testbench (`examples/reflex_rtl_tb.v`); the checked-in reflex plant uses `dt = 1/64 s`
 - synthesize, program, and close a live hardware-in-the-loop (`HIL`) reflex loop over WebHID / WebUSB USB-C directly onto Lattice ECP5 FPGA targets (`iCESugar-Pro` CMSIS-DAP/`iCELink` and Great Scott Gadgets `Cynthion`), streaming real-time joint encoder stimuli out and capturing cycle-exact silicon reflex torques back into the 3d arena [not-implemented: `sel2rtl` Verilog reflex emission and `iverilog` bit-exact verification are implemented; live in-browser ECP5 bitstream synthesis and WebHID/USB-C `iCESugar-Pro` / `Cynthion` hardware-in-the-loop streaming are not yet wired]
 
 ## interfaces

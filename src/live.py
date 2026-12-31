@@ -544,7 +544,7 @@ fn mppi_rollout_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let g  = x0_target[p_off + 4u];
       let bc = x0_target[p_off + 5u];
       let bp = x0_target[p_off + 6u];
-      let f_wind = cfg.sig_wind * zw2;
+      let f_wind = cfg.sig_wind * zw2 / sqrt(max(dt, 1e-12));
       let dyn = cartpole_dyn(q[0], q[1], v[0], v[1], u[0], mc, mp, lp, Ip, g, bc, bp, f_wind);
       let xdd = dyn[0];
       let thdd = dyn[6];
@@ -619,7 +619,7 @@ fn mppi_rollout_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let dyn = quadrotor_dyn(
         q[3], q[4], q[5], v[0], v[1], v[2], v[3], v[4], v[5],
         u_thrust, u[1], u[2], u[3], mass, g, Ixx, Iyy, Izz, 0.18, 0.04,
-        cfg.sig_wind * zw0, cfg.sig_wind * zw1, 0.5 * cfg.sig_wind * zw2
+        cfg.sig_wind * zw0 / sqrt(max(dt, 1e-12)), cfg.sig_wind * zw1 / sqrt(max(dt, 1e-12)), 0.5 * cfg.sig_wind * zw2 / sqrt(max(dt, 1e-12))
       );
       v[0] = milstein_v_step(q[0], v[0], u[0], dyn[0], cfg.sig_u0, cfg.sig_um, 0.0, cfg.sig_wind, dt, zw0)[0];
       v[1] = milstein_v_step(q[1], v[1], u[0], dyn[6], cfg.sig_u0, cfg.sig_um, 0.0, cfg.sig_wind, dt, zw1)[0];
@@ -652,8 +652,9 @@ fn mppi_rollout_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let fx_cmd = clamp(u[0], -f_lat_lim, f_lat_lim);
       let fy_cmd = clamp(u[1], -f_lat_lim, f_lat_lim);
       let fz_cmd = clamp(mass * g + u[2], 0.2 * mass * g, 2.5 * mass * g);
-      let ax = (fx_cmd + cfg.sig_wind * zw1) / mass - 0.8 * v[0];
-      let ay = (fy_cmd + cfg.sig_wind * zw2) / mass - 0.8 * v[1];
+      let wind_scale = 1.0 / sqrt(max(dt, 1e-12));
+      let ax = (fx_cmd + cfg.sig_wind * zw1 * wind_scale) / mass - 0.8 * v[0];
+      let ay = (fy_cmd + cfg.sig_wind * zw2 * wind_scale) / mass - 0.8 * v[1];
       let az = fz_cmd / mass - g - 2.5 * v[2] - 18.0 * (q[2] - h_des);
       v[0] = milstein_v_step(q[0], v[0], u[0], ax, cfg.sig_u0, cfg.sig_um, cfg.sig_slip, cfg.sig_wind, dt, zw0)[0];
       v[1] = milstein_v_step(q[1], v[1], u[1], ay, cfg.sig_u0, cfg.sig_um, cfg.sig_slip, cfg.sig_wind, dt, zw1)[0];
