@@ -70,6 +70,10 @@ def test_nested_ito_generator_hessian_trace_and_milstein_derivatives_match_finit
         np.array([-1.25]),
     )[0, 0]
     assert abs(mil_val - 0.5 * g_val * dg_dv_fd) < 1e-8
+    assert g_val >= 0.0
+    g_reverse = float(K.ito_diff_mil(0.45, 1.25, 3.4, 0.08, 0.15, 0.22, 0.12)[0])
+    assert g_reverse >= 0.0
+    assert abs(g_val - g_reverse) < 1e-12
 
 
 def test_zero_noise_deterministic_reduction_and_joseph_psd_covariance():

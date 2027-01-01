@@ -15,12 +15,16 @@ motor_diff(u, sig_u0, sig_um) =
   (sig_u0 * sig_u0 + sig_um * sig_um * u * u > 0.0) *
   sqrt(max(sig_u0 * sig_u0 + sig_um * sig_um * u * u, 1e-30))
 
--- State- and control-dependent velocity/slip diffusion for a joint or contact coordinate:
--- G_x(q, v, u, sig_u0, sig_um, sig_slip, sig_wind) =
---   sig_u0 + sig_um * sqrt(u^2 + 1e-8 * (sig_um > 0)) + sig_slip * v + sig_wind * cos(q)
+-- State- and control-dependent velocity/slip diffusion for a joint or contact coordinate.
+-- Intensities combine in quadrature so G is a nonnegative diffusion coefficient:
+-- G_x = sqrt(sig_u0^2 + (sig_um u)^2 + (sig_slip v)^2 + (sig_wind cos(q))^2)
+-- When every intensity is 0, G = 0 identically.
 state_ctrl_diff(q, v, u, sig_u0, sig_um, sig_slip, sig_wind) =
-  sig_u0 + sig_um * u_mag + sig_slip * v + sig_wind * cos(q)
-  where u_mag = (sig_um > 0.0) * sqrt(u * u + 1e-8)
+  (intensity2 > 0.0) * sqrt(max(intensity2, 1e-30))
+  where intensity2 = sig_u0 * sig_u0
+        + sig_um * sig_um * u * u
+        + sig_slip * sig_slip * v * v
+        + sig_wind * sig_wind * cos(q) * cos(q)
 
 -- Exact symbolic Milstein velocity-diffusion correction:
 -- For dv = f_v(q, v, u) dt + G_v(q, v, u) dW_t,

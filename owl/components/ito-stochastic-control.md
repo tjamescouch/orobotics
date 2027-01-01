@@ -29,6 +29,6 @@ depends on:
 ## invariants
 
 - when diffusion `G(x, u) == 0`, Milstein rollouts, Fokker–Planck mean propagation, and stochastic `iLQR` reduce within `1e-11` in float64 to deterministic dynamics and deterministic `iLQR`
-- belief covariance `Sigma_t` remains symmetric and positive-semidefinite (`lambda_min >= -1e-12`) across all steps via Joseph-form updates
+- belief covariance `Sigma_t` remains symmetric and positive-semidefinite (`lambda_min >= -1e-12`) across all steps via eigenvalue projection of the discrete Lyapunov update
 - on linear-quadratic stochastic oscillator benchmarks with additive and multiplicative noise, the Monte Carlo ensemble mean and covariance match the analytical Fokker–Planck / Lyapunov ODE solution within `2e-2` relative error
 - under multiplicative actuator and slip noise, risk-sensitive Itô control achieves strictly lower fall and slip failure rates than certainty-equivalent deterministic MPC on seeded benchmarks

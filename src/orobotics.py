@@ -1157,7 +1157,6 @@ def evalAccelerationsAndJacobians(
         J_q = np.array([[res[1], res[2]], [res[7], res[8]]], dtype=np.float64)
         J_v = np.array([[res[3], res[4]], [res[9], res[10]]], dtype=np.float64)
         J_u = np.array([[res[5]], [res[11]]], dtype=np.float64)
-        # Optional elastic rail / tip contact via sel2metal contact_wrench
         if contact_plane_z is not None:
             tip_x = q[0] + p["lp"] * math.sin(q[1])
             tip_z = p["lp"] * math.cos(q[1])
@@ -1170,8 +1169,19 @@ def evalAccelerationsAndJacobians(
             fx, fz, fn = float(cw[0]), float(cw[14]), float(cw[21])
             if fn > 1e-8:
                 wrenches.append({"point": [tip_x, 0.0, tip_z], "force": [fx, 0.0, fz], "fn": fn})
-            # Chain-rule exact contact acceleration sensitivity through M(q)^{-1} J_tip^T f_c
-            # For pure analytical Jacobian parity test on contact, we also expose exact contact_wrench Jacobians!
+            # Map the tip contact wrench into cart-pole generalized coordinates and accelerations.
+            j_tip = np.array([
+                [1.0, p["lp"] * math.cos(q[1])],
+                [0.0, -p["lp"] * math.sin(q[1])],
+            ], dtype=np.float64)
+            tau_c = j_tip.T @ np.array([fx, fz], dtype=np.float64)
+            mass = np.array([
+                [p["mc"] + p["mp"], p["mp"] * p["lp"] * math.cos(q[1])],
+                [p["mp"] * p["lp"] * math.cos(q[1]), p["mp"] * p["lp"] * p["lp"] + p["Ip"]],
+            ], dtype=np.float64)
+            vdot = vdot + np.linalg.solve(mass, tau_c)
+            # Contact makes the SEL free-flight Jacobians incomplete; finite-difference the contacted vdot.
+            J_q = J_v = J_u = None
         return {"vdot": vdot, "dvdot_dq": J_q, "dvdot_dv": J_v, "dvdot_du": J_u, "wrenches": wrenches}
 
     if model.benchmark_kind == "acrobot":
@@ -1229,20 +1239,22 @@ def evalAccelerationsAndJacobians(
             J_l = fk["jacobians"][lnk.name]
             for g in lnk.geoms:
                 if g.kind == "sphere":
-                    pt = p_l + R_l @ g.offset_pos
-                    r_s = g.size[0]
-                    vel_pt = J_l[3:, :] @ v + np.cross(J_l[:3, :] @ v, R_l @ g.offset_pos)
+                    origin = p_l + R_l @ g.offset_pos
+                    r_s = float(g.size[0])
+                    n_world = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    r_contact = R_l @ g.offset_pos - r_s * n_world
+                    pt = p_l + r_contact
+                    vel_pt = J_l[3:, :] @ v + np.cross(J_l[:3, :] @ v, r_contact)
                     cw = K.contact_wrench(
-                        pt[0], pt[1], pt[2] - r_s, vel_pt[0], vel_pt[1], vel_pt[2],
+                        pt[0], pt[1], pt[2], vel_pt[0], vel_pt[1], vel_pt[2],
                         contact_plane_z, 0.0, 0.0, 1.0, contact_kn, contact_kd, contact_mu, 0.04, 1e-3,
                     )
                     f_vec = np.array([cw[0], cw[7], cw[14]], dtype=np.float64)
                     fn = float(cw[21])
                     if fn > 1e-8:
                         wrenches.append({"link": lnk.name, "point": pt.tolist(), "force": f_vec.tolist(), "fn": fn})
-                    # Generalized torque J_pt^T f_c
-                    r_off = R_l @ g.offset_pos
-                    J_pt = J_l[3:, :] - _skew(r_off) @ J_l[:3, :]
+                    # Generalized torque J_contact^T f_c at the sphere-plane contact point
+                    J_pt = J_l[3:, :] - _skew(r_contact) @ J_l[:3, :]
                     tau_full = tau_full + J_pt.T @ f_vec
 
     vdot = aba(model, q, v, tau_full)
@@ -1253,6 +1265,67 @@ def evalAccelerationsAndJacobians(
         B_sel[v_i, idx_u] = 1.0
     J_u = M_inv @ B_sel
     return {"vdot": vdot, "dvdot_dq": None, "dvdot_dv": None, "dvdot_du": J_u, "wrenches": wrenches}
+
+
+def _central_diff_vec(fn, x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    f0 = np.atleast_1d(np.asarray(fn(x), dtype=np.float64))
+    jac = np.zeros((f0.size, x.size), dtype=np.float64)
+    for i in range(x.size):
+        xp = x.copy()
+        xm = x.copy()
+        xp[i] += eps
+        xm[i] -= eps
+        jac[:, i] = (np.atleast_1d(fn(xp)) - np.atleast_1d(fn(xm))) / (2.0 * eps)
+    return jac
+
+
+def _euler_rates_from_body_omega(rpy: np.ndarray, omega_body: np.ndarray) -> np.ndarray:
+    """Map body angular velocity to ZYX Euler rates, regularized at the pitch singularity."""
+    roll, pitch = float(rpy[0]), float(rpy[1])
+    wx, wy, wz = float(omega_body[0]), float(omega_body[1]), float(omega_body[2])
+    sr, cr = math.sin(roll), math.cos(roll)
+    sp, cp = math.sin(pitch), math.cos(pitch)
+    cp_reg = cp if abs(cp) >= 1e-4 else math.copysign(1e-4, cp if cp != 0.0 else 1.0)
+    pitch_dot = cr * wy - sr * wz
+    yaw_dot = (sr * wy + cr * wz) / cp_reg
+    roll_dot = wx + sp * yaw_dot
+    return np.array([roll_dot, pitch_dot, yaw_dot], dtype=np.float64)
+
+
+def configuration_rate(model: RobotModel, q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Return qdot(q, v). Revolute/prismatic/spherical coordinates already store qdot in v.
+    Free-joint v is body spatial velocity [omega_body; v_body], so q = [p; rpy] needs a map."""
+    q = np.asarray(q, dtype=np.float64)
+    v = np.asarray(v, dtype=np.float64)
+    if model.benchmark_kind == "quadrotor":
+        p = model.params
+        res = K.quadrotor_dyn(
+            q[3], q[4], q[5],
+            v[0], v[1], v[2], v[3], v[4], v[5],
+            0.0, 0.0, 0.0, 0.0, p["mass"], p["g"], p["Ixx"], p["Iyy"], p["Izz"], 0.0, 0.0, 0.0, 0.0, 0.0,
+        )
+        return np.array([v[0], v[1], v[2], res[33], res[39], res[43]], dtype=np.float64)
+
+    qdot = np.zeros(model.nq, dtype=np.float64)
+    for j in model.joints:
+        if j.nq == 0:
+            continue
+        qj = q[j.q_idx: j.q_idx + j.nq]
+        vj = v[j.v_idx: j.v_idx + j.nv]
+        if j.kind == "free":
+            Rj = _rpy_to_rot(qj[3:6])
+            qdot[j.q_idx: j.q_idx + 3] = Rj @ vj[3:6]
+            qdot[j.q_idx + 3: j.q_idx + 6] = _euler_rates_from_body_omega(qj[3:6], vj[0:3])
+        else:
+            qdot[j.q_idx: j.q_idx + j.nq] = vj[: j.nq]
+    return qdot
+
+
+def _qdot_equals_velocity(model: RobotModel) -> bool:
+    if model.benchmark_kind == "quadrotor":
+        return False
+    return not any(j.kind == "free" for j in model.joints)
 
 
 def stepDynamics(
@@ -1279,15 +1352,7 @@ def stepDynamics(
     u = np.asarray(control, dtype=np.float64)
 
     def qdot_from_v(q_curr: np.ndarray, v_curr: np.ndarray) -> np.ndarray:
-        if model.benchmark_kind == "quadrotor":
-            p = model.params
-            res = K.quadrotor_dyn(
-                q_curr[3], q_curr[4], q_curr[5],
-                v_curr[0], v_curr[1], v_curr[2], v_curr[3], v_curr[4], v_curr[5],
-                0.0, 0.0, 0.0, 0.0, p["mass"], p["g"], p["Ixx"], p["Iyy"], p["Izz"], 0.0, 0.0, 0.0, 0.0, 0.0,
-            )
-            return np.array([v_curr[0], v_curr[1], v_curr[2], res[33], res[39], res[43]], dtype=np.float64)
-        return v_curr
+        return configuration_rate(model, q_curr, v_curr)
 
     ev0 = evalAccelerationsAndJacobians(
         model, q0, v0, u,
@@ -1299,16 +1364,20 @@ def stepDynamics(
         v1 = v0 + dt * ev0["vdot"]
         q1 = q0 + dt * qdot_from_v(q0, v1)
     elif integrator == "verlet":
-        # 2-stage velocity-Verlet / Leapfrog (2nd-order symplectic on separable/general mechanical Hamiltonians)
-        q_half = q0 + 0.5 * dt * qdot_from_v(q0, v0)
-        ev_half = evalAccelerationsAndJacobians(
-            model, q_half, v0, u,
-            contact_plane_z=contact_plane_z, contact_kn=contact_kn, contact_kd=contact_kd, contact_mu=contact_mu,
-        )
-        v1 = v0 + dt * ev_half["vdot"]
-        q1 = q_half + 0.5 * dt * qdot_from_v(q_half, v1)
+        # Velocity Verlet: half-kick, drift, half-kick. Second-order for mechanical systems.
+        v_half = v0 + 0.5 * dt * ev0["vdot"]
+        q1 = q0 + dt * qdot_from_v(q0, v_half)
+        # Close the second half-kick at v1. Acceleration depends on v (Coriolis/damping),
+        # so a few fixed-point iterations recover second-order accuracy.
+        v1 = v_half.copy()
+        for _ in range(4):
+            ev_end = evalAccelerationsAndJacobians(
+                model, q1, v1, u,
+                contact_plane_z=contact_plane_z, contact_kn=contact_kn, contact_kd=contact_kd, contact_mu=contact_mu,
+            )
+            v1 = v_half + 0.5 * dt * ev_end["vdot"]
     elif integrator in ("rk2", "midpoint"):
-        # Implicit midpoint (symplectic order-2 Gauss-Legendre integrator for general non-separable M(q) Hamiltonians!)
+        # Fixed-point iteration of implicit midpoint (Gauss-Legendre order 2 when the residual is small).
         q_m = q0 + 0.5 * dt * qdot_from_v(q0, v0)
         v_m = v0 + 0.5 * dt * ev0["vdot"]
         for _ in range(3):
@@ -1359,17 +1428,64 @@ def stepDynamics(
         "energy": mechanicalEnergy(model, q1, v1),
         "saturated": saturated,
     }
-    if compute_jacobians and ev0["dvdot_dq"] is not None:
+    if compute_jacobians:
         nq, nv, nu = model.nq, model.nv, model.nu
         Aq = ev0["dvdot_dq"]
         Av = ev0["dvdot_dv"]
         Bu = ev0["dvdot_du"]
-        # Discrete symplectic Euler Jacobian of x_{k+1} = [q_{k+1}; v_{k+1}] wrt x_k = [q_k; v_k] and u_k
-        A_disc = np.block([
-            [np.eye(nq) + (dt * dt) * Aq, dt * (np.eye(nv) + dt * Av)],
-            [dt * Aq, np.eye(nv) + dt * Av],
-        ])
-        B_disc = np.vstack([(dt * dt) * Bu, dt * Bu])
+        use_analytic = (
+            integrator == "symplectic"
+            and Aq is not None
+            and Av is not None
+            and Bu is not None
+            and _qdot_equals_velocity(model)
+        )
+        if use_analytic:
+            # Discrete symplectic Euler Jacobian of x_{k+1} = [q_{k+1}; v_{k+1}] wrt x_k and u_k
+            A_disc = np.block([
+                [np.eye(nq) + (dt * dt) * Aq, dt * (np.eye(nv) + dt * Av)],
+                [dt * Aq, np.eye(nv) + dt * Av],
+            ])
+            B_disc = np.vstack([(dt * dt) * Bu, dt * Bu])
+        else:
+            x0 = np.concatenate([q0, v0])
+
+            def _step_xu(xx: np.ndarray, uu: np.ndarray) -> np.ndarray:
+                st = stepDynamics(
+                    model, (xx[:nq], xx[nq:]), uu, dt,
+                    integrator=integrator, compute_jacobians=False,
+                    contact_plane_z=contact_plane_z, contact_kn=contact_kn,
+                    contact_kd=contact_kd, contact_mu=contact_mu,
+                )
+                return np.concatenate([st["q"], st["v"]])
+
+            A_disc = _central_diff_vec(lambda xx: _step_xu(xx, u), x0)
+            B_disc = _central_diff_vec(lambda uu: _step_xu(x0, uu), u)
+            if Aq is None:
+                Aq = _central_diff_vec(
+                    lambda qq: evalAccelerationsAndJacobians(
+                        model, qq, v0, u,
+                        contact_plane_z=contact_plane_z, contact_kn=contact_kn,
+                        contact_kd=contact_kd, contact_mu=contact_mu,
+                    )["vdot"],
+                    q0,
+                )
+                Av = _central_diff_vec(
+                    lambda vv: evalAccelerationsAndJacobians(
+                        model, q0, vv, u,
+                        contact_plane_z=contact_plane_z, contact_kn=contact_kn,
+                        contact_kd=contact_kd, contact_mu=contact_mu,
+                    )["vdot"],
+                    v0,
+                )
+                Bu = _central_diff_vec(
+                    lambda uu: evalAccelerationsAndJacobians(
+                        model, q0, v0, uu,
+                        contact_plane_z=contact_plane_z, contact_kn=contact_kn,
+                        contact_kd=contact_kd, contact_mu=contact_mu,
+                    )["vdot"],
+                    u,
+                )
         out["A"] = A_disc
         out["B"] = B_disc
         out["dvdot_dq"] = Aq
@@ -1527,7 +1643,7 @@ def stepStochasticMilstein(
             qi, float(v[i]), ui, float(vdot[i]),
             sig_u0, sig_um, sig_slip, sig_wind, dt, zi,
         )[0])
-    q_next = q + dt * v_next
+    q_next = q + dt * configuration_rate(model, q, v_next)
     return q_next, v_next
 
 
@@ -1739,7 +1855,8 @@ def solveStochasticMPC(
             p = model.params
             dyn = K.cartpole_dyn(
                 q_b[:, 0], q_b[:, 1], v_b[:, 0], v_b[:, 1], u_b[:, 0],
-                p["mc"], p["mp"], p["lp"], p["Ip"], p["g"], p["bc"], p["bp"], sig_wind * zw[:, t, 0],
+                p["mc"], p["mp"], p["lp"], p["Ip"], p["g"], p["bc"], p["bp"],
+                sig_wind * zw[:, t, 0] / math.sqrt(max(dt, 1e-12)),
             )
             v_b[:, 0] = K.milstein_v_step(
                 q_b[:, 0], v_b[:, 0], u_b[:, 0], dyn[0], sig_u0, sig_um, sig_slip, 0.0, dt, zw[:, t, 0],
